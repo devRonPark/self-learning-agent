@@ -63,3 +63,19 @@
 - 영향: consumer가 존재하지 않는 `/api/v1/window/health`를 호출하거나, stale generated client로 template API를 계속 사용할 수 있다.
 - 지금 해결하지 않은 이유: target API를 아직 구현하지 않았고 이번 작업은 현재 route 코드를 수정하거나 generated client를 재생성하지 않는다.
 - 가능한 방향: target API를 정한 뒤 route prefix·operation ID를 정리하고 OpenAPI·TypeScript·Rust client를 한 번에 다시 생성한다.
+
+## WSL Tauri native test dependency 부재
+
+- 조건: WSL에서 `cargo test --manifest-path tauri/Cargo.toml`을 실행할 때.
+- 증상: 사용자 공간 GCC/linker는 준비할 수 있었지만 `pkg-config`와 GTK/WebKit 개발 패키지가 없어 `glib-sys`, `gobject-sys`, `gdk-sys` build script가 중단된다.
+- 영향: OAuth·Credential·JWT·Refresh·Gateway·AppState의 Rust 테스트 소스는 존재하지만 WSL에서 전체 실행 결과를 만들 수 없다.
+- 지금 해결하지 않은 이유: 시스템 패키지 설치 권한이 없고, Linux native dependency를 Spike 범위에 추가하지 않는다. OS Credential과 최종 개발 빌드의 검증 대상은 Windows 10/11이다.
+- 가능한 방향: Windows MSVC 환경에서 `cargo test`/`cargo check`를 실행하거나, 별도 권한으로 WSL native development packages를 준비한 뒤 동일 명령을 재실행한다.
+
+## Windows 실제 계정 증거 미수집
+
+- 조건: WSL 작업 환경에서 Spike를 검증할 때.
+- 증상: Windows Credential Manager, 브라우저 OAuth callback, 앱 재시작 복원, 실제 Codex Streaming, logout 후 Credential 제거를 실행할 수 없다.
+- 영향: 코드·Mock·프런트엔드 build 증거만으로는 승인된 완료 증거 전체를 충족하지 못한다.
+- 지금 해결하지 않은 이유: 현재 세션은 WSL 우선 검증 단계이며 Windows 10/11 native 환경이 필요하다.
+- 가능한 방향: Windows에서 FastAPI health prerequisite와 Tauri dev build를 실행하고 수동 증거를 첨부한다.
