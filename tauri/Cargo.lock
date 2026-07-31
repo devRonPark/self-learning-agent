@@ -3912,12 +3912,15 @@ name = "tauri-fastapi-full-stack-template"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "client",
  "envy",
  "log",
  "once_cell",
+ "rand 0.8.5",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
@@ -3925,6 +3928,8 @@ dependencies = [
  "tokio",
  "tower-http",
  "ureq",
+ "url",
+ "windows",
 ]
 
 [[package]]
