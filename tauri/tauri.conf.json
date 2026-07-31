@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.example.tauri-fastapi-full-stack-template",
   "build": {
-    "beforeDevCommand": "cd ../frontend && bun run dev",
+    "beforeDevCommand": "cd frontend && bun run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "cd ../frontend && bun run build",
+    "beforeBuildCommand": "cd frontend && bun run build",
     "frontendDist": "../frontend/dist"
   },
   "app": {
