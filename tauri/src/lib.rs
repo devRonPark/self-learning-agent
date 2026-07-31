@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod gateway;
 
 mod config;
 mod socket_server;
