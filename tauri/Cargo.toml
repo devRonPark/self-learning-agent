@@ -34,6 +34,7 @@ base64 = "0.22"
 rand = "0.8"
 sha2 = "0.10"
 url = "2"
+ring = "0.17"
 
 # Generated API client
 client = { path = "src/client" }

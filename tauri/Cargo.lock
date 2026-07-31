@@ -3918,6 +3918,7 @@ dependencies = [
  "log",
  "once_cell",
  "rand 0.8.5",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
