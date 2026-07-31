@@ -1,6 +1,6 @@
+import { createFileRoute } from "@tanstack/react-router"
 import { Channel, invoke } from "@tauri-apps/api/core"
 import { listen, type UnlistenFn } from "@tauri-apps/api/event"
-import { createFileRoute } from "@tanstack/react-router"
 import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
@@ -67,7 +67,9 @@ function ChatGptSpike() {
   const [response, setResponse] = useState("")
   const [requestId, setRequestId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const activeStream = useRef<{ requestId: string; generation: number } | null>(null)
+  const activeStream = useRef<{ requestId: string; generation: number } | null>(
+    null,
+  )
 
   useEffect(() => {
     if (!isTauri()) {
@@ -80,9 +82,12 @@ function ChatGptSpike() {
       try {
         const current = await invoke<AuthStatus>("get_auth_status")
         setStatus(current)
-        unlisten = await listen<AuthStatus>("provider-status-changed", (event) => {
-          setStatus(event.payload)
-        })
+        unlisten = await listen<AuthStatus>(
+          "provider-status-changed",
+          (event) => {
+            setStatus(event.payload)
+          },
+        )
       } catch (cause) {
         setError(errorMessage(cause))
       }
@@ -142,7 +147,8 @@ function ChatGptSpike() {
           return
         }
 
-        if (event.kind === "delta") setResponse((current) => current + event.text)
+        if (event.kind === "delta")
+          setResponse((current) => current + event.text)
         if (event.kind === "completed" || event.kind === "cancelled") {
           activeStream.current = null
           setRequestId(null)
@@ -175,8 +181,12 @@ function ChatGptSpike() {
   return (
     <section className="space-y-6">
       <header className="space-y-2">
-        <p className="text-sm font-medium text-primary">Self Learning Agent / Spike</p>
-        <h1 className="text-3xl font-semibold tracking-tight">ChatGPT OAuth와 Codex Streaming</h1>
+        <p className="text-sm font-medium text-primary">
+          Self Learning Agent / Spike
+        </p>
+        <h1 className="text-3xl font-semibold tracking-tight">
+          ChatGPT OAuth와 Codex Streaming
+        </h1>
         <p className="text-muted-foreground">
           Token은 Rust와 Windows Credential Manager 경계를 벗어나지 않습니다.
         </p>
@@ -190,13 +200,23 @@ function ChatGptSpike() {
             <StatusRow label="연결 상태" value={status.persistent_state} />
             <StatusRow label="실행 상태" value={status.execution_state} />
             <StatusRow label="Account ID" value={status.account_id ?? "-"} />
-            <StatusRow label="만료 시각" value={formatExpiry(status.expires_at_unix_seconds)} />
+            <StatusRow
+              label="만료 시각"
+              value={formatExpiry(status.expires_at_unix_seconds)}
+            />
           </dl>
           <div className="mt-5 flex flex-wrap gap-2">
-            <Button onClick={startOAuth} disabled={status.execution_state === "connecting"}>
+            <Button
+              onClick={startOAuth}
+              disabled={status.execution_state === "connecting"}
+            >
               ChatGPT 로그인
             </Button>
-            <Button variant="outline" onClick={logout} disabled={status.persistent_state === "disconnected"}>
+            <Button
+              variant="outline"
+              onClick={logout}
+              disabled={status.persistent_state === "disconnected"}
+            >
               로그아웃
             </Button>
           </div>
@@ -212,20 +232,34 @@ function ChatGptSpike() {
             disabled={busy}
           />
           <div className="mt-3 flex gap-2">
-            <Button onClick={submitPrompt} disabled={busy || status.persistent_state !== "connected"}>
+            <Button
+              onClick={submitPrompt}
+              disabled={busy || status.persistent_state !== "connected"}
+            >
               {busy ? "Streaming 중…" : "전송"}
             </Button>
-            <Button variant="outline" onClick={cancelPrompt} disabled={!requestId}>
+            <Button
+              variant="outline"
+              onClick={cancelPrompt}
+              disabled={!requestId}
+            >
               취소
             </Button>
           </div>
-          <div className="mt-5 min-h-40 whitespace-pre-wrap rounded-md bg-muted p-4 text-sm" aria-live="polite">
+          <div
+            className="mt-5 min-h-40 whitespace-pre-wrap rounded-md bg-muted p-4 text-sm"
+            aria-live="polite"
+          >
             {response || "Streaming 응답이 여기에 표시됩니다."}
           </div>
         </div>
       </div>
 
-      {error && <p className="rounded-md border border-destructive/50 bg-destructive/10 p-3 text-sm">{error}</p>}
+      {error && (
+        <p className="rounded-md border border-destructive/50 bg-destructive/10 p-3 text-sm">
+          {error}
+        </p>
+      )}
     </section>
   )
 }
