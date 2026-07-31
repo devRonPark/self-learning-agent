@@ -361,7 +361,7 @@ impl AppState {
     }
 
     fn forward_envelope(&self, envelope: GatewayEnvelope) {
-        let (sink, terminal, failure_code) = {
+        let result = {
             let mut guard = self.inner.active_prompt.lock().unwrap();
             let Some(active) = guard.as_mut() else {
                 return;
@@ -381,9 +381,16 @@ impl AppState {
                 GatewayEnvelope::Failed { code, .. } => Some(code.clone()),
                 _ => None,
             };
-            (Arc::clone(&active.sink), terminal, failure_code)
+            (
+                Arc::clone(&active.sink),
+                terminal,
+                failure_code,
+                request_id.to_string(),
+                generation,
+            )
         };
 
+        let (sink, terminal, failure_code, request_id, generation) = result;
         sink.send(envelope);
         if terminal {
             if let Some(code) = failure_code {
