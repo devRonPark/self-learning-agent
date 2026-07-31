@@ -52,20 +52,21 @@ impl RefreshHttpClient for UreqRefreshHttpClient {
 }
 
 fn classify_http_failure(status: u16, body: &str) -> RefreshFailure {
-    if status == 429 || status >= 500 {
-        return RefreshFailure::Transient;
-    }
     let error = serde_json::from_str::<Value>(body).ok().and_then(|body| {
         body.get("error")
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    if matches!(status, 401 | 403)
-        || matches!(
-            error.as_deref(),
-            Some("invalid_grant" | "invalid_client" | "unauthorized_client")
-        )
-    {
+    if matches!(
+        error.as_deref(),
+        Some("invalid_grant" | "invalid_client" | "unauthorized_client")
+    ) {
+        return RefreshFailure::PermanentAuth;
+    }
+    if status == 429 || status >= 500 {
+        return RefreshFailure::Transient;
+    }
+    if matches!(status, 401 | 403) {
         RefreshFailure::PermanentAuth
     } else {
         RefreshFailure::Transient
@@ -457,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_invalid_grant_and_permanent_auth_without_misclassifying_transient_statuses() {
+    fn permanent_oauth_error_body_takes_priority_over_transient_http_status() {
         assert_eq!(
             classify_http_failure(400, r#"{"error":"invalid_grant"}"#),
             RefreshFailure::PermanentAuth
@@ -468,7 +469,11 @@ mod tests {
         );
         assert_eq!(
             classify_http_failure(429, r#"{"error":"invalid_grant"}"#),
-            RefreshFailure::Transient
+            RefreshFailure::PermanentAuth
+        );
+        assert_eq!(
+            classify_http_failure(503, r#"{"error":"invalid_grant"}"#),
+            RefreshFailure::PermanentAuth
         );
         assert_eq!(classify_http_failure(503, ""), RefreshFailure::Transient);
     }
