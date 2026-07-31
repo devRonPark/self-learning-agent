@@ -1,4 +1,5 @@
 mod config;
+pub mod auth;
 mod socket_server;
 
 use std::sync::Mutex;
