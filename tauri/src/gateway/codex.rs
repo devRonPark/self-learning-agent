@@ -640,7 +640,7 @@ fn error_code(value: &Value) -> &str {
         .unwrap_or("provider_request_failed")
 }
 
-fn failed(request_id: &str, generation: u64, code: &str) -> GatewayEnvelope {
+pub(crate) fn failed(request_id: &str, generation: u64, code: &str) -> GatewayEnvelope {
     GatewayEnvelope::Failed {
         request_id: request_id.to_string(),
         generation,
@@ -649,7 +649,7 @@ fn failed(request_id: &str, generation: u64, code: &str) -> GatewayEnvelope {
     }
 }
 
-fn error_message(code: &str) -> &str {
+pub(crate) fn error_message(code: &str) -> &str {
     match code {
         "busy" => "Another prompt is already running.",
         "reauth_required" => "Sign in to ChatGPT again.",

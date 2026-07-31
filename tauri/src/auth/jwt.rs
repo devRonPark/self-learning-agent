@@ -285,10 +285,7 @@ mod tests {
         engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
         Engine,
     };
-    use ring::{
-        rand::SystemRandom,
-        signature::{self, KeyPair},
-    };
+    use ring::{rand::SystemRandom, signature};
     use serde_json::{json, Value};
     use std::{collections::VecDeque, sync::Mutex};
 

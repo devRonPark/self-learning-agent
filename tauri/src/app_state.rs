@@ -291,11 +291,12 @@ impl AppState {
         self.update_status(|status| status.execution_state = ExecutionState::Prompting);
 
         let state = self.clone();
+        let finish_request_id = request_id.clone();
         thread::spawn(move || {
             for envelope in run.receiver {
                 state.forward_envelope(envelope);
             }
-            state.finish_generation(&request_id, generation);
+            state.finish_generation(&finish_request_id, generation);
         });
         Ok(request_id)
     }

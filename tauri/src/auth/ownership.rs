@@ -84,7 +84,8 @@ mod windows_impl {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     pub fn try_reclaim_existing_listener(generation: u64) -> OwnershipDecision {
@@ -143,8 +144,12 @@ mod windows_impl {
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
             let mut buffer = vec![0_u16; 32768];
             let mut len = buffer.len() as u32;
-            let result =
-                QueryFullProcessImageNameW(process, 0, PWSTR(buffer.as_mut_ptr()), &mut len);
+            let result = QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut len,
+            );
             let _ = CloseHandle(process);
             result.ok()?;
             buffer.truncate(len as usize);
