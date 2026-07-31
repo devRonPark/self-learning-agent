@@ -255,10 +255,12 @@ async fn start_chatgpt_oauth(
     state.begin_oauth();
     let pending = state.pending_oauth();
     let generation = pending.lock().unwrap().next_generation();
+    let failure_state = state.inner().clone();
     let listener = match LoopbackCallbackListener::bind(
         Arc::clone(&pending),
         state.completing_exchanger(),
         generation,
+        Arc::new(move || failure_state.fail_oauth()),
     )
     .await
     {

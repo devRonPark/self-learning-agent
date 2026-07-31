@@ -229,6 +229,10 @@ impl AppState {
 
     pub fn fail_oauth(&self) {
         self.inner.pending_oauth.lock().unwrap().cancel_active();
+        self.finish_oauth_failure();
+    }
+
+    fn finish_oauth_failure(&self) {
         self.update_status(|status| {
             if status.persistent_state != PersistentState::Connected {
                 status.persistent_state = PersistentState::Disconnected;
@@ -342,14 +346,14 @@ impl AppState {
         }
     }
 
-    fn complete_oauth(&self, tokens: TokenResponse) -> Result<(), AppError> {
+    pub(crate) fn complete_oauth(&self, tokens: TokenResponse) -> Result<(), AppError> {
         match self.inner.auth.store_oauth(tokens) {
             Ok(connected) => {
                 self.set_connected(connected, PersistentState::Connected);
                 Ok(())
             }
             Err(error) => {
-                self.set_disconnected();
+                self.finish_oauth_failure();
                 Err(error)
             }
         }

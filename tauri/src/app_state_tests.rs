@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct FakeAuth {
     restore: Mutex<VecDeque<Result<RestoreResult, AppError>>>,
+    store_oauth: Mutex<VecDeque<Result<ConnectedAuth, AppError>>>,
     logout: Mutex<VecDeque<Result<(), AppError>>>,
     operations: Arc<Mutex<Vec<&'static str>>>,
 }
@@ -34,6 +35,19 @@ impl FakeAuth {
             ..Self::default()
         }
     }
+
+    fn with_oauth_failure(error: AppError) -> Self {
+        Self {
+            restore: Mutex::new(VecDeque::from([Ok(RestoreResult::Connected(
+                ConnectedAuth {
+                    account_id: "acct_existing".to_string(),
+                    expires_at_unix_seconds: 2_000_000_120,
+                },
+            ))])),
+            store_oauth: Mutex::new(VecDeque::from([Err(error)])),
+            ..Self::default()
+        }
+    }
 }
 
 impl AuthRuntime for FakeAuth {
@@ -46,7 +60,11 @@ impl AuthRuntime for FakeAuth {
     }
 
     fn store_oauth(&self, _tokens: TokenResponse) -> Result<ConnectedAuth, AppError> {
-        unreachable!("OAuth storage is not used by these state tests")
+        self.store_oauth
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("OAuth result configured")
     }
 
     fn logout(&self) -> Result<(), AppError> {
@@ -199,6 +217,45 @@ fn restart_is_connected_only_after_restore_probe_result() {
     let emitted = events.statuses.lock().unwrap();
     assert_eq!(emitted[0].execution_state, ExecutionState::Restoring);
     assert_eq!(emitted.last().unwrap(), &status);
+}
+
+#[test]
+fn callback_failure_clears_connecting_to_disconnected_idle() {
+    let state = state(
+        Arc::new(FakeAuth::default()),
+        Arc::new(FakePromptBackend::default()),
+    );
+
+    state.begin_oauth();
+    state.fail_oauth();
+
+    let status = state.status();
+    assert_eq!(status.persistent_state, PersistentState::Disconnected);
+    assert_eq!(status.execution_state, ExecutionState::Idle);
+}
+
+#[test]
+fn oauth_validation_failure_preserves_existing_connection_without_logout() {
+    let auth = Arc::new(FakeAuth::with_oauth_failure(AppError::from_code(
+        "jwt_invalid",
+    )));
+    let state = state(auth.clone(), Arc::new(FakePromptBackend::default()));
+    state.restore();
+    state.begin_oauth();
+
+    let result = state.complete_oauth(TokenResponse {
+        id_token: "invalid-test-id".to_string(),
+        access_token: "unused-test-access".to_string(),
+        refresh_token: "unused-test-refresh".to_string(),
+        expires_in: 3600,
+    });
+
+    assert_eq!(result, Err(AppError::from_code("jwt_invalid")));
+    let status = state.status();
+    assert_eq!(status.persistent_state, PersistentState::Connected);
+    assert_eq!(status.execution_state, ExecutionState::Idle);
+    assert_eq!(status.account_id.as_deref(), Some("acct_existing"));
+    assert!(auth.operations.lock().unwrap().is_empty());
 }
 
 #[test]

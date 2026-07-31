@@ -185,17 +185,10 @@ impl<B: CredentialBackend> CredentialStore<B> {
             Ok(())
         })();
 
-        zero_bytes(&mut expected);
-        if matches!(
-            &result,
-            Err(
-                CredentialStoreError::WriteFailed
-                    | CredentialStoreError::ReadFailed
-                    | CredentialStoreError::Corrupt
-            )
-        ) {
-            let _ = self.backend.delete(target);
+        if result.is_err() {
+            let _ = self.remove_if_matches(target, &expected);
         }
+        zero_bytes(&mut expected);
         result
     }
 
@@ -238,12 +231,26 @@ impl<B: CredentialBackend> CredentialStore<B> {
         let Some(mut raw) = self.backend.read(slot)? else {
             return Ok(None);
         };
-        let parsed = CredentialRecord::from_canonical_json_bytes(&raw).map(|record| SlotRecord {
-            slot,
-            record,
-        });
+        let parsed = CredentialRecord::from_canonical_json_bytes(&raw)
+            .map(|record| SlotRecord { slot, record });
         zero_bytes(&mut raw);
         parsed.map(Some)
+    }
+
+    fn remove_if_matches(
+        &self,
+        slot: CredentialSlot,
+        expected: &[u8],
+    ) -> Result<(), CredentialStoreError> {
+        let Some(mut raw) = self.backend.read(slot)? else {
+            return Ok(());
+        };
+        let matches = raw == expected;
+        zero_bytes(&mut raw);
+        if matches {
+            self.backend.delete(slot)?;
+        }
+        Ok(())
     }
 
     fn select_current(
@@ -396,14 +403,7 @@ mod windows_credential_manager {
     pub fn read(slot: CredentialSlot) -> Result<Option<Vec<u8>>, CredentialStoreError> {
         let target_name = wide(slot.target_name());
         let mut credential: *mut CredentialW = ptr::null_mut();
-        let ok = unsafe {
-            CredReadW(
-                target_name.as_ptr(),
-                CRED_TYPE_GENERIC,
-                0,
-                &mut credential,
-            )
-        };
+        let ok = unsafe { CredReadW(target_name.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
         if ok == 0 {
             let error = unsafe { GetLastError() };
             if error == ERROR_NOT_FOUND {
@@ -591,7 +591,9 @@ mod tests {
     fn round_trips_through_fake_backend() {
         let store = CredentialStore::new(FakeCredentialBackend::default());
 
-        store.store(record(1, "access_a", "refresh_a")).expect("store");
+        store
+            .store(record(1, "access_a", "refresh_a"))
+            .expect("store");
 
         assert_eq!(
             store.current().expect("read"),
@@ -679,6 +681,61 @@ mod tests {
     }
 
     #[test]
+    fn failed_old_slot_delete_rolls_back_only_the_new_generation() {
+        let mut backend = FakeCredentialBackend::default();
+        backend.put_raw(
+            CredentialSlot::A,
+            record(4, "old_access", "old_refresh")
+                .to_canonical_json_bytes()
+                .unwrap(),
+        );
+        backend.fail_next_delete(CredentialSlot::A);
+        let store = CredentialStore::new(backend);
+
+        let error = store
+            .store(record(5, "new_access", "new_refresh"))
+            .expect_err("old-slot delete fails");
+
+        assert_eq!(error.code(), "credential_delete_failed");
+        assert_eq!(
+            store.current().expect("old remains current"),
+            Some(record(4, "old_access", "old_refresh"))
+        );
+        assert_eq!(
+            store
+                .backend()
+                .read_raw(CredentialSlot::B)
+                .expect("new slot readable"),
+            None
+        );
+    }
+
+    #[test]
+    fn targeted_rollback_does_not_delete_a_replaced_slot() {
+        let mut backend = FakeCredentialBackend::default();
+        backend.put_raw(
+            CredentialSlot::B,
+            record(6, "replacement_access", "replacement_refresh")
+                .to_canonical_json_bytes()
+                .unwrap(),
+        );
+        let store = CredentialStore::new(backend);
+        let mut partial_new = record(5, "new_access", "new_refresh")
+            .to_canonical_json_bytes()
+            .unwrap();
+
+        store
+            .remove_if_matches(CredentialSlot::B, &partial_new)
+            .expect("rollback check");
+        zero_bytes(&mut partial_new);
+
+        assert_eq!(
+            store.current().expect("replacement remains current"),
+            Some(record(6, "replacement_access", "replacement_refresh"))
+        );
+    }
+
+    #[test]
     fn malformed_or_invalid_record_is_typed_corruption() {
         let mut backend = FakeCredentialBackend::default();
         backend.put_raw(CredentialSlot::A, br#"{"generation":1,"access_token":"","refresh_token":"r","account_id":"acct","expires_at_unix_seconds":1}"#.to_vec());
@@ -750,9 +807,7 @@ mod tests {
         backend.fail_next_delete(CredentialSlot::B);
         let store = CredentialStore::new(backend);
 
-        let error = store
-            .logout()
-            .expect_err("delete failure is reported");
+        let error = store.logout().expect_err("delete failure is reported");
 
         assert_eq!(error.code(), "credential_delete_failed");
         assert!(error.credential_may_remain());
