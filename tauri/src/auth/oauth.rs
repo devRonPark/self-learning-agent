@@ -126,7 +126,10 @@ where
     }
 }
 
-pub fn open_authorize_url(opener: &dyn BrowserOpener, attempt: &OAuthAttempt) -> Result<(), AuthError> {
+pub fn open_authorize_url(
+    opener: &dyn BrowserOpener,
+    attempt: &OAuthAttempt,
+) -> Result<(), AuthError> {
     let url = attempt.authorize_url()?;
     opener.open_url(&url)
 }
@@ -217,7 +220,10 @@ impl PendingOAuth {
         self.active = Some(ActiveAttempt { attempt, listener });
     }
 
-    pub fn start_attempt(&mut self, listener: Option<Box<dyn OAuthListenerHandle>>) -> OAuthAttempt {
+    pub fn start_attempt(
+        &mut self,
+        listener: Option<Box<dyn OAuthListenerHandle>>,
+    ) -> OAuthAttempt {
         let attempt = OAuthAttempt::new(self.next_generation + 1);
         self.replace_attempt(attempt.clone(), listener);
         attempt
@@ -246,7 +252,9 @@ impl PendingOAuth {
 
         let form = TokenExchangeForm::authorization_code(&code, &active.attempt.verifier);
         match exchanger.exchange_authorization_code(form) {
-            Ok(_) => CallbackHttpResponse::ok("OAuth connection complete. You can return to the app."),
+            Ok(_) => {
+                CallbackHttpResponse::ok("OAuth connection complete. You can return to the app.")
+            }
             Err(_) => CallbackHttpResponse::bad_request("OAuth token exchange failed."),
         }
     }
@@ -369,8 +377,7 @@ mod tests {
     fn authorize_url_uses_fixed_codex_wire_and_redirect() {
         let url = build_authorize_url("state-123", "challenge-456").unwrap();
         let parsed = url::Url::parse(&url).unwrap();
-        let params: std::collections::BTreeMap<_, _> =
-            parsed.query_pairs().into_owned().collect();
+        let params: std::collections::BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
 
         assert_eq!(
             parsed.as_str().split('?').next().unwrap(),
@@ -398,7 +405,10 @@ mod tests {
                 ("grant_type".to_string(), "authorization_code".to_string()),
                 ("client_id".to_string(), CODEX_PUBLIC_CLIENT_ID.to_string()),
                 ("code".to_string(), "code-1".to_string()),
-                ("redirect_uri".to_string(), CALLBACK_REDIRECT_URI.to_string()),
+                (
+                    "redirect_uri".to_string(),
+                    CALLBACK_REDIRECT_URI.to_string()
+                ),
                 ("code_verifier".to_string(), "verifier-1".to_string()),
             ]
         );
@@ -426,8 +436,10 @@ mod tests {
         let mut pending = PendingOAuth::default();
         pending.replace_attempt(fixed_attempt("state-1", "verifier"), None);
 
-        let response =
-            pending.handle_callback(CallbackQuery::from_pairs(&[("state", "state-1")]), &exchanger);
+        let response = pending.handle_callback(
+            CallbackQuery::from_pairs(&[("state", "state-1")]),
+            &exchanger,
+        );
 
         assert_eq!(response.status, 400);
         assert_eq!(exchanger.calls.load(Ordering::SeqCst), 0);
@@ -478,7 +490,10 @@ mod tests {
         };
         let mut pending = PendingOAuth::default();
 
-        pending.replace_attempt(fixed_attempt("old-state", "old-verifier"), Some(Box::new(previous)));
+        pending.replace_attempt(
+            fixed_attempt("old-state", "old-verifier"),
+            Some(Box::new(previous)),
+        );
         pending.replace_attempt(fixed_attempt("new-state", "new-verifier"), None);
 
         assert_eq!(cancelled.load(Ordering::SeqCst), 1);

@@ -88,7 +88,11 @@ mod windows_impl {
     };
 
     pub fn try_reclaim_existing_listener(generation: u64) -> OwnershipDecision {
-        let Ok(mut pipe) = OpenOptions::new().read(true).write(true).open(CONTROL_PIPE_NAME) else {
+        let Ok(mut pipe) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(CONTROL_PIPE_NAME)
+        else {
             return OwnershipDecision::FailPortInUse;
         };
 
@@ -139,7 +143,8 @@ mod windows_impl {
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
             let mut buffer = vec![0_u16; 32768];
             let mut len = buffer.len() as u32;
-            let result = QueryFullProcessImageNameW(process, 0, PWSTR(buffer.as_mut_ptr()), &mut len);
+            let result =
+                QueryFullProcessImageNameW(process, 0, PWSTR(buffer.as_mut_ptr()), &mut len);
             let _ = CloseHandle(process);
             result.ok()?;
             buffer.truncate(len as usize);
@@ -265,6 +270,9 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn non_windows_reclaim_is_explicitly_unavailable() {
-        assert_eq!(try_reclaim_existing_listener(1), OwnershipDecision::FailPortInUse);
+        assert_eq!(
+            try_reclaim_existing_listener(1),
+            OwnershipDecision::FailPortInUse
+        );
     }
 }
