@@ -258,6 +258,13 @@ pub struct GatewayCancel {
 }
 
 impl GatewayCancel {
+    pub fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            stream_abort: Arc::new(Mutex::new(None)),
+        }
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Some(abort) = self.stream_abort.lock().unwrap().as_ref() {
@@ -265,7 +272,7 @@ impl GatewayCancel {
         }
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
 
@@ -278,6 +285,7 @@ impl GatewayCancel {
 }
 
 pub struct GatewayRun {
+    pub generation: u64,
     pub cancel: GatewayCancel,
     pub receiver: Receiver<GatewayEnvelope>,
 }
@@ -312,16 +320,17 @@ where
 {
     pub fn start(&self, request: GatewayRequest) -> GatewayRun {
         let (sender, receiver) = mpsc::channel();
-        let cancel = GatewayCancel {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            stream_abort: Arc::new(Mutex::new(None)),
-        };
+        let cancel = GatewayCancel::new();
 
         let generation = {
             let mut state = self.state.lock().unwrap();
             if state.busy {
                 let _ = sender.send(failed(&request.request_id, state.generation, "busy"));
-                return GatewayRun { cancel, receiver };
+                return GatewayRun {
+                    generation: state.generation,
+                    cancel,
+                    receiver,
+                };
             }
             state.busy = true;
             state.generation += 1;
@@ -344,7 +353,11 @@ where
             state.lock().unwrap().busy = false;
         });
 
-        GatewayRun { cancel, receiver }
+        GatewayRun {
+            generation,
+            cancel,
+            receiver,
+        }
     }
 }
 
