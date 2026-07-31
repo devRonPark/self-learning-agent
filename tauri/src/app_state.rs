@@ -389,6 +389,7 @@ impl AppState {
             if let Some(code) = failure_code {
                 self.apply_provider_failure(&code);
             }
+            self.finish_generation(&request_id, generation);
         }
     }
 

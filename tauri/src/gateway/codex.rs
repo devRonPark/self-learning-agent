@@ -291,6 +291,21 @@ pub struct GatewayRun {
 }
 
 #[derive(Clone)]
+struct GatewayEmitter {
+    sender: Sender<GatewayEnvelope>,
+    state: Arc<Mutex<GatewayState>>,
+}
+
+impl GatewayEmitter {
+    fn send(&self, envelope: GatewayEnvelope) {
+        if envelope.is_terminal() {
+            self.state.lock().unwrap().busy = false;
+        }
+        let _ = self.sender.send(envelope);
+    }
+}
+
+#[derive(Clone)]
 pub struct CodexGateway<A, H> {
     auth: Arc<A>,
     http: Arc<H>,
@@ -339,7 +354,10 @@ where
 
         let auth = Arc::clone(&self.auth);
         let http = Arc::clone(&self.http);
-        let state = Arc::clone(&self.state);
+        let emitter = GatewayEmitter {
+            sender,
+            state: Arc::clone(&self.state),
+        };
         let worker_cancel = cancel.clone();
         thread::spawn(move || {
             run_generation(
@@ -348,9 +366,8 @@ where
                 request,
                 generation,
                 worker_cancel,
-                sender,
+                emitter,
             );
-            state.lock().unwrap().busy = false;
         });
 
         GatewayRun {
@@ -367,20 +384,20 @@ fn run_generation<A, H>(
     request: GatewayRequest,
     generation: u64,
     cancel: GatewayCancel,
-    sender: Sender<GatewayEnvelope>,
+    emitter: GatewayEmitter,
 ) where
     A: GatewayAuth,
     H: HttpTransport,
 {
     if cancel.is_cancelled() {
-        let _ = sender.send(cancelled(&request.request_id, generation));
+        emitter.send(cancelled(&request.request_id, generation));
         return;
     }
 
     let first_credential = match auth.refresh_if_needed() {
         Ok(credential) => credential,
         Err(error) => {
-            let _ = sender.send(failed(&request.request_id, generation, error.code()));
+            emitter.send(failed(&request.request_id, generation, error.code()));
             return;
         }
     };
@@ -391,7 +408,7 @@ fn run_generation<A, H>(
             let refreshed = match auth.force_refresh() {
                 Ok(credential) => credential,
                 Err(error) => {
-                    let _ = sender.send(failed(&request.request_id, generation, error.code()));
+                    emitter.send(failed(&request.request_id, generation, error.code()));
                     return;
                 }
             };
@@ -399,12 +416,12 @@ fn run_generation<A, H>(
             match http.post(retry) {
                 Ok(response) if response.status == 401 => {
                     let _ = auth.invalidate();
-                    let _ = sender.send(failed(&request.request_id, generation, "reauth_required"));
+                    emitter.send(failed(&request.request_id, generation, "reauth_required"));
                 }
-                result => handle_http_result(result, request, generation, cancel, sender),
+                result => handle_http_result(result, request, generation, cancel, emitter),
             }
         }
-        result => handle_http_result(result, request, generation, cancel, sender),
+        result => handle_http_result(result, request, generation, cancel, emitter),
     }
 }
 
@@ -450,34 +467,34 @@ fn handle_http_result(
     request: GatewayRequest,
     generation: u64,
     cancel: GatewayCancel,
-    sender: Sender<GatewayEnvelope>,
+    emitter: GatewayEmitter,
 ) {
     match result {
         Err(TransportError::Timeout | TransportError::Temporary) => {
-            let _ = sender.send(failed(
+            emitter.send(failed(
                 &request.request_id,
                 generation,
                 "temporarily_unavailable",
             ));
         }
         Err(TransportError::Cancelled) => {
-            let _ = sender.send(cancelled(&request.request_id, generation));
+            emitter.send(cancelled(&request.request_id, generation));
         }
         Ok(response) if response.status == 429 || response.status >= 500 => {
-            let _ = sender.send(failed(
+            emitter.send(failed(
                 &request.request_id,
                 generation,
                 "temporarily_unavailable",
             ));
         }
         Ok(response) if (400..500).contains(&response.status) => {
-            let _ = sender.send(failed(
+            emitter.send(failed(
                 &request.request_id,
                 generation,
                 "provider_request_failed",
             ));
         }
-        Ok(response) => stream_response(response, request, generation, cancel, sender),
+        Ok(response) => stream_response(response, request, generation, cancel, emitter),
     }
 }
 
@@ -486,14 +503,14 @@ fn stream_response(
     request: GatewayRequest,
     generation: u64,
     cancel: GatewayCancel,
-    sender: Sender<GatewayEnvelope>,
+    emitter: GatewayEmitter,
 ) {
     cancel.attach_stream(Arc::clone(&response.abort));
     if cancel.is_cancelled() {
-        let _ = sender.send(cancelled(&request.request_id, generation));
+        emitter.send(cancelled(&request.request_id, generation));
         return;
     }
-    let _ = sender.send(GatewayEnvelope::Started {
+    emitter.send(GatewayEnvelope::Started {
         request_id: request.request_id.clone(),
         generation,
     });
@@ -501,7 +518,7 @@ fn stream_response(
     let mut frame = SseFrame::default();
     loop {
         if cancel.is_cancelled() {
-            let _ = sender.send(cancelled(&request.request_id, generation));
+            emitter.send(cancelled(&request.request_id, generation));
             return;
         }
 
@@ -509,7 +526,7 @@ fn stream_response(
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(TransportError::Timeout | TransportError::Temporary) => {
-                let _ = sender.send(failed(
+                emitter.send(failed(
                     &request.request_id,
                     generation,
                     "temporarily_unavailable",
@@ -517,19 +534,19 @@ fn stream_response(
                 return;
             }
             Err(TransportError::Cancelled) => {
-                let _ = sender.send(cancelled(&request.request_id, generation));
+                emitter.send(cancelled(&request.request_id, generation));
                 return;
             }
         };
 
         if cancel.is_cancelled() {
-            let _ = sender.send(cancelled(&request.request_id, generation));
+            emitter.send(cancelled(&request.request_id, generation));
             return;
         }
 
         if line.is_empty() {
             if !frame.is_empty()
-                && handle_frame(&frame, &request.request_id, generation, &sender).is_terminal()
+                && handle_frame(&frame, &request.request_id, generation, &emitter).is_terminal()
             {
                 return;
             }
@@ -545,11 +562,11 @@ fn stream_response(
     }
 
     if !frame.is_empty()
-        && handle_frame(&frame, &request.request_id, generation, &sender).is_terminal()
+        && handle_frame(&frame, &request.request_id, generation, &emitter).is_terminal()
     {
         return;
     }
-    let _ = sender.send(failed(&request.request_id, generation, "stream_incomplete"));
+    emitter.send(failed(&request.request_id, generation, "stream_incomplete"));
 }
 
 #[derive(Default)]
@@ -579,11 +596,11 @@ fn handle_frame(
     frame: &SseFrame,
     request_id: &str,
     generation: u64,
-    sender: &Sender<GatewayEnvelope>,
+    emitter: &GatewayEmitter,
 ) -> FrameOutcome {
     let data = frame.data.join("\n");
     if data == "[DONE]" {
-        let _ = sender.send(failed(request_id, generation, "stream_incomplete"));
+        emitter.send(failed(request_id, generation, "stream_incomplete"));
         return FrameOutcome::Terminal;
     }
     if data.is_empty() {
@@ -593,7 +610,7 @@ fn handle_frame(
     let parsed: Value = match serde_json::from_str(&data) {
         Ok(parsed) => parsed,
         Err(_) => {
-            let _ = sender.send(failed(request_id, generation, "malformed"));
+            emitter.send(failed(request_id, generation, "malformed"));
             return FrameOutcome::Terminal;
         }
     };
@@ -606,10 +623,10 @@ fn handle_frame(
     match event_type {
         "response.output_text.delta" => {
             let Some(delta) = parsed.get("delta").and_then(Value::as_str) else {
-                let _ = sender.send(failed(request_id, generation, "malformed"));
+                emitter.send(failed(request_id, generation, "malformed"));
                 return FrameOutcome::Terminal;
             };
-            let _ = sender.send(GatewayEnvelope::Delta {
+            emitter.send(GatewayEnvelope::Delta {
                 request_id: request_id.to_string(),
                 generation,
                 text: delta.to_string(),
@@ -617,14 +634,14 @@ fn handle_frame(
             FrameOutcome::Continue
         }
         "response.completed" => {
-            let _ = sender.send(GatewayEnvelope::Completed {
+            emitter.send(GatewayEnvelope::Completed {
                 request_id: request_id.to_string(),
                 generation,
             });
             FrameOutcome::Terminal
         }
         "error" | "response.failed" => {
-            let _ = sender.send(failed(request_id, generation, error_code(&parsed)));
+            emitter.send(failed(request_id, generation, error_code(&parsed)));
             FrameOutcome::Terminal
         }
         _ => FrameOutcome::Continue,

@@ -16,6 +16,7 @@ impl CredentialSlot {
         }
     }
 
+    #[cfg(test)]
     fn label(self) -> &'static str {
         match self {
             CredentialSlot::A => "a",
