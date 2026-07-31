@@ -13,7 +13,7 @@
 | Provider 연결 | ChatGPT OAuth/Codex Spike 구현·자동 실행 미완료 | PKCE/state, Account ID/`exp`, Windows Credential Manager record, Refresh/401 재시도, Codex SSE Gateway와 Tauri Channel이 구현됐다. 실제 Windows 계정·native build 증거가 남아 있다. |
 | Agent 실행 계층 | 후보 검토 전 | Google ADK Python을 우선 검토하지만 Custom LLM Adapter·Streaming·Tool Call·PyInstaller Spike 전에는 채택하지 않는다. |
 | 학습 domain | 미구현 | LearningSession·Question·Answer 및 실행 metadata가 아직 없다. |
-| 테스트 | Rust 자동 검증 코드 구현·WSL 실행 차단 | state, Account ID/exp, Credential lifecycle, Refresh/rotation/concurrency, 401, SSE, cancel/stale/logout 테스트가 있다. WSL에는 pkg-config·GTK/WebKit 개발 패키지가 없어 전체 Tauri test가 실행되지 않았다. |
+| 테스트 | Windows Rust 자동 검증 65개 통과·WSL 실행 차단 | state, Account ID/exp, Credential lifecycle, Refresh/rotation/concurrency, 401, SSE, cancel/stale/logout 테스트가 Windows에서 통과했다. WSL에는 pkg-config·GTK/WebKit 개발 패키지가 없어 동일 suite를 실행할 수 없다. |
 
 ## 이번 전환에서 확인된 결정
 

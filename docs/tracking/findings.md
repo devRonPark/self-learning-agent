@@ -76,6 +76,6 @@
 
 - 조건: WSL 작업 환경에서 Spike를 검증할 때.
 - 증상: Windows Credential Manager, 브라우저 OAuth callback, 앱 재시작 복원, 실제 Codex Streaming, logout 후 Credential 제거를 실행할 수 없다.
-- 영향: 코드·Mock·프런트엔드 build 증거만으로는 승인된 완료 증거 전체를 충족하지 못한다.
+- 영향: Windows Rust 자동 테스트 65개는 통과했지만, 코드·Mock·프런트엔드 build 증거만으로는 승인된 실제 계정 완료 증거 전체를 충족하지 못한다.
 - 지금 해결하지 않은 이유: 현재 세션은 WSL 우선 검증 단계이며 Windows 10/11 native 환경이 필요하다.
 - 가능한 방향: Windows에서 FastAPI health prerequisite와 Tauri dev build를 실행하고 수동 증거를 첨부한다.
