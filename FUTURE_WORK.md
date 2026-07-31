@@ -1,119 +1,23 @@
-# Future Work
+# 향후 검토 항목
 
-> This document tracks potential improvements and features for the Tauri + FastAPI Full Stack Template.
->
-> **Status**: Integration is complete. The template is functional with:
-> - FastAPI backend with SQLite and optional auth
-> - React frontend with TanStack Router and shadcn/ui
-> - Tauri desktop app with PyInstaller sidecar packaging
-> - OpenAPI codegen for TypeScript + Rust
+이 파일은 현재 제품 기능의 권위 있는 명세가 아니다. 구현 상태와 확정된 범위는 `docs/tracking/status.md`에 기록한다.
 
-## Completed
+## 우선 구현
 
-- [x] Backend setup with SQLite and optional auth
-- [x] Frontend migration with TanStack Router and shadcn/ui
-- [x] API client generation (TypeScript + Rust via openapi-generator)
-- [x] Makefile with dev/build/clean commands
-- [x] Database location defaults to `project_root/.data` in development
-- [x] PyInstaller spec file for packaging Python backend
-- [x] Graceful shutdown with SIGTERM/SIGKILL handling
-- [x] Full build pipeline (AppImage, .deb, .rpm tested on Linux)
-- [x] README with setup and customization instructions
+- User/JWT/signup/admin/Item template 제거
+- AppSetting, ModelProviderAccount, LearningSession, LearningQuestion, LearningAnswer, ExecutionRecord migration
+- Tauri/Rust의 ChatGPT OAuth·Token Refresh·OS Credential 저장·Provider 선택
+- Rust Local Model Gateway와 Python Agent의 Custom LLM Adapter
+- Google ADK Python의 단일 Agent/결정론적 Workflow Spike
+- Provider payload 최소화와 민감정보 비기록 검증
 
----
+## ADK 채택 조건
 
-## Remaining Tasks
+Google ADK는 현재 기능이 아니라 후보다. 검증된 버전 고정, Custom LLM Adapter, Streaming, Tool Call, PyInstaller 패키징이 모두 성공한 뒤에만 채택을 결정한다. 다중 Agent, A2A, MCP, Vertex AI Agent Engine, Cloud Session, Cloud Memory는 초기 범위에서 제외한다.
 
-### Medium Priority
+## 이후 schema 후보
 
-| Task | Description |
-|------|-------------|
-| **Password recovery routes** | Remove or redesign `recover-password.tsx` and `reset-password.tsx` (email system was removed) |
-| **Operation ID cleanup** | Shorten FastAPI operation IDs for cleaner client codegen (currently auto-generated long names) |
-| **Route cleanup** | Remove unused password recovery routes from backend |
+- v0.2.0: LearningSource, Concept, Mastery, ReviewItem, ReviewAttempt
+- v0.3.0: SourceChunk, SourceImportAttempt, SourceSelection, YouTube/PDF metadata
 
-### Low Priority
-
-| Task | Description |
-|------|-------------|
-| **Multi-platform testing** | Test build on macOS and Windows |
-| **User settings page** | UI for enabling/disabling auth, changing port, etc. |
-| **Better error handling** | Show user-friendly error messages when backend fails to start |
-| **File-based logging** | Write sidecar logs to file in production (currently console only) |
-| **Settings persistence** | Allow users to configure and save preferences |
-| **Auto-update** | Integrate Tauri's updater plugin |
-
----
-
-## Reference Architecture
-
-For reference, the original integration plan is preserved below:
-
-### Sidecar Architecture
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│                      Tauri Application                        │
-│                                                              │
-│  ┌─────────────────────────────────────────────────────────┐ │
-│  │                    Rust Core (Tauri)                     │ │
-│  │                                                         │ │
-│  │  • Spawn FastAPI sidecar on app start                   │ │
-│  │  • Monitor sidecar health (port 1430)                   │ │
-│  │  • Kill sidecar on app close                            │ │
-│  │  • Provide app_data_dir path to sidecar                 │ │
-│  │  • Handle native OS integrations                        │ │
-│  └─────────────────────────────────────────────────────────┘ │
-│                            │                                  │
-│                   spawn/manage                                │
-│                            ▼                                  │
-│  ┌─────────────────────────────────────────────────────────┐ │
-│  │              FastAPI Sidecar (PyInstaller)              │ │
-│  │                                                         │ │
-│  │  • Runs on 127.0.0.1:1430                              │ │
-│  │  • SQLite database in app_data_dir                      │ │
-│  │  • Receives config via env vars (DATA_DIR, HOST, PORT)  │ │
-│  │  • Health endpoint: /api/v1/health                      │ │
-│  └─────────────────────────────────────────────────────────┘ │
-│                            ▲                                  │
-│                    HTTP requests                              │
-│                            │                                  │
-│  ┌─────────────────────────────────────────────────────────┐ │
-│  │                  React Frontend (Webview)               │ │
-│  │                                                         │ │
-│  │  • TanStack Router for routing                          │ │
-│  │  • TanStack Query for server state                     │ │
-│  │  • shadcn/ui components                                │ │
-│  │  • API calls to http://127.0.0.1:1430                  │ │
-│  └─────────────────────────────────────────────────────────┘ │
-└──────────────────────────────────────────────────────────────┘
-```
-
-### Development vs Production
-
-| Aspect | Development | Production |
-|--------|-------------|------------|
-| **Backend** | Runs via `uvicorn --reload` (separate terminal) | Bundled PyInstaller binary spawned by Tauri |
-| **Frontend** | Vite dev server (HMR) | Built static files |
-| **Database** | `.data/app.db` (project root) | `~/.local/share/com.example.tauri-fastapi-full-stack-template/app.db` |
-| **Auth** | Optional (AUTH_REQUIRED=false) | Optional (AUTH_REQUIRED=false) |
-
-### Data Model Flow
-
-```
-┌─────────────────┐      ┌─────────────────┐      ┌─────────────────┐
-│  FastAPI Models │  →   │  OpenAPI Schema │  →   │  TypeScript &   │
-│  (SQLModel)     │      │  (openapi.json) │      │  Rust Types     │
-└─────────────────┘      └─────────────────┘      │  (auto-gen)     │
-                                                   └─────────────────┘
-```
-
-### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `AUTH_REQUIRED` | `false` | Enable authentication requirement |
-| `SECRET_KEY` | auto-generated | JWT signing key |
-| `HOST` | `127.0.0.1` | Backend bind address |
-| `PORT` | `1430` | Backend port |
-| `DATA_DIR` | `.data` (dev) / app_data_dir (prod) | Database location |
+보존 기간, 앱 제거 후 사용자 데이터 보존, export 정책의 세부 내용은 별도 제품 결정이 필요하다.

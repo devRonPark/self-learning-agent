@@ -1,0 +1,64 @@
+# 운영 절차
+
+## 사전 요구사항
+
+Linux, macOS 또는 Windows에서 Rust toolchain, bun(Node.js 포함), uv(Python 3.11 이상)를 준비한다. Tauri CLI는 저장소의 setup 명령이 cargo로 설치하므로 Rust가 먼저 있어야 한다. 네트워크가 필요한 dependency 설치가 끝나야 backend·Frontend·Tauri를 실행할 수 있다.
+
+## 최초 설치
+
+저장소 루트에서 다음 순서로 실행한다.
+
+```bash
+make setup
+```
+
+이 명령은 Tauri CLI를 설치하고 `frontend`에서 bun dependency를 설치한 뒤 `fastapi`에서 uv dependency를 동기화한다. 이 순서를 건너뛰면 이후 Make target이 필요한 명령이나 package를 찾지 못할 수 있다.
+
+## 개발 실행
+
+첫 번째 터미널에서 backend를 실행한다.
+
+```bash
+make fastapi
+```
+
+두 번째 터미널에서 Tauri와 Vite를 실행한다.
+
+```bash
+make dev
+```
+
+개발 FastAPI는 `127.0.0.1:1430`, Vite는 `localhost:1420`을 사용한다. Tauri 개발 모드는 backend sidecar를 spawn하지 않으므로 backend를 먼저 띄워야 한다. Frontend만 확인할 때는 `make dev-frontend`를 사용하지만 backend API가 필요한 화면은 동작하지 않는다.
+
+## DB 초기화와 경로
+
+```bash
+make init-db
+```
+
+이 명령은 개발 `DATA_DIR=$(프로젝트 루트)/.data`에서 migration과 초기 데이터를 실행한다. FastAPI startup도 같은 prestart 흐름을 실행한다. 패키지 실행에서는 Tauri가 OS별 app data directory를 `DATA_DIR`로 전달한다. 개발 DB를 삭제하거나 복사할 때는 `.data/app.db`, WAL, SHM 파일을 함께 고려한다.
+
+## API client 생성
+
+```bash
+make generate-client
+```
+
+실행 순서는 FastAPI app에서 OpenAPI JSON 생성, Frontend TypeScript client 생성 및 lint, Rust client 생성, 불필요한 Rust generator 산출물 정리, Tauri `cargo check` 확인이다. 현재 script는 `cargo check` 실패를 경고로 출력하고도 종료 상태는 성공으로 남길 수 있으므로, 출력만 보고 검증 통과로 간주하지 말고 실제 exit status와 compiler output을 확인한다. backend route·model을 바꾼 뒤 이 명령을 실행하지 않으면 두 소비자 client가 오래된 계약을 가리킬 수 있다.
+
+## 패키징
+
+```bash
+make package-backend
+make package
+```
+
+첫 명령은 PyInstaller sidecar를 만들고 `tauri/binaries/fastapi-server*`에 배치한다. 두 번째 명령은 그 sidecar를 포함해 Tauri installer를 만든다. `make package`는 backend package가 먼저 있어야 하며, 결과는 `tauri/target/release/bundle/` 아래에 생성된다. Windows installer는 Windows 환경에서 별도로 검증해야 한다.
+
+## 확인할 환경값
+
+`DATA_DIR`은 DB가 생성될 디렉터리, `HOST`와 `PORT`는 local backend bind, `ENVIRONMENT`는 local/development/production 구분이다. `PROJECT_NAME`, `API_V1_STR`, `DATABASE_NAME`은 API 이름·prefix·DB 파일명을 조정한다. Tauri가 production sidecar에 전달하는 `DATA_DIR`, `HOST`, `PORT`가 실제 기대 경로와 일치하는지 패키지 실행 때 확인한다. 현재 `AUTH_REQUIRED` 및 JWT 관련 환경값은 legacy template 설정이므로 Provider Credential 설정에 재사용하지 않는다.
+
+## 현재 검증 한계
+
+저장소에는 자동화된 애플리케이션 test가 없다. 따라서 setup 성공, `/api/v1/health` 응답, client 생성 결과, `cargo check`, package 산출물 존재는 각각 별도 확인 사항이며 어느 하나가 전체 기능 검증을 대신하지 않는다. macOS·Windows 패키징과 Provider·학습 Workflow는 현재 구현되지 않았다.
