@@ -1,23 +1,28 @@
-use serde::{Deserialize, Serialize};
+use serde::{
+    ser::{SerializeStruct, Serializer},
+    Deserialize, Serialize,
+};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
-        Arc,
+        Arc, Mutex,
     },
     thread,
+    time::Duration,
 };
 
 pub const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 pub const DEFAULT_MODEL: &str = "gpt-5.4";
+const CODEX_INSTRUCTIONS: &str = "You are Codex.";
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GatewayRequest {
     pub request_id: String,
-    pub instructions: String,
-    pub input_text: String,
+    pub prompt: String,
     pub model: Option<String>,
 }
 
@@ -59,16 +64,22 @@ pub struct HttpRequest {
 pub struct HttpResponse {
     pub status: u16,
     pub stream: Box<dyn SseStream + Send>,
+    pub abort: Arc<dyn StreamAbort>,
 }
 
 pub trait SseStream {
     fn next_line(&mut self) -> Result<Option<String>, TransportError>;
 }
 
+pub trait StreamAbort: Send + Sync {
+    fn abort(&self);
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TransportError {
     Timeout,
     Temporary,
+    Cancelled,
 }
 
 pub trait HttpTransport: Send + Sync {
@@ -79,50 +90,85 @@ pub struct UreqHttpTransport;
 
 impl HttpTransport for UreqHttpTransport {
     fn post(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        let mut call = ureq::post(request.url);
+        let agent = ureq::AgentBuilder::new()
+            .timeout_read(STREAM_READ_TIMEOUT)
+            .build();
+        let mut call = agent.post(request.url);
         for (name, value) in &request.headers {
             call = call.set(name, value);
         }
 
         match call.send_string(&request.body.to_string()) {
-            Ok(response) => Ok(HttpResponse {
-                status: response.status(),
-                stream: Box::new(LineSseStream::new(response.into_reader())),
-            }),
-            Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-                status,
-                stream: Box::new(LineSseStream::new(response.into_reader())),
-            }),
+            Ok(response) => Ok(line_response(response.status(), response.into_reader())),
+            Err(ureq::Error::Status(status, response)) => {
+                Ok(line_response(status, response.into_reader()))
+            }
             Err(ureq::Error::Transport(_)) => Err(TransportError::Temporary),
         }
     }
 }
 
+fn line_response(status: u16, reader: Box<dyn Read + Send + Sync + 'static>) -> HttpResponse {
+    let abort = Arc::new(LineStreamAbort::default());
+    HttpResponse {
+        status,
+        stream: Box::new(LineSseStream::new(reader, Arc::clone(&abort))),
+        abort,
+    }
+}
+
+#[derive(Default)]
+struct LineStreamAbort {
+    aborted: AtomicBool,
+}
+
+impl StreamAbort for LineStreamAbort {
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+    }
+}
+
 struct LineSseStream {
     reader: BufReader<Box<dyn Read + Send + Sync + 'static>>,
+    abort: Arc<LineStreamAbort>,
 }
 
 impl LineSseStream {
-    fn new(reader: Box<dyn Read + Send + Sync + 'static>) -> Self {
+    fn new(reader: Box<dyn Read + Send + Sync + 'static>, abort: Arc<LineStreamAbort>) -> Self {
         Self {
             reader: BufReader::new(reader),
+            abort,
         }
     }
 }
 
 impl SseStream for LineSseStream {
     fn next_line(&mut self) -> Result<Option<String>, TransportError> {
-        let mut line = String::new();
-        match self.reader.read_line(&mut line) {
-            Ok(0) => Ok(None),
-            Ok(_) => Ok(Some(line.trim_end_matches(['\r', '\n']).to_string())),
-            Err(_) => Err(TransportError::Temporary),
+        loop {
+            if self.abort.aborted.load(Ordering::SeqCst) {
+                return Err(TransportError::Cancelled);
+            }
+
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => return Ok(None),
+                Ok(_) => return Ok(Some(line.trim_end_matches(['\r', '\n']).to_string())),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(TransportError::Temporary),
+            }
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GatewayEnvelope {
     Started {
         request_id: String,
@@ -131,7 +177,7 @@ pub enum GatewayEnvelope {
     Delta {
         request_id: String,
         generation: u64,
-        delta: String,
+        text: String,
     },
     Completed {
         request_id: String,
@@ -145,7 +191,53 @@ pub enum GatewayEnvelope {
         request_id: String,
         generation: u64,
         code: String,
+        message: String,
     },
+}
+
+impl Serialize for GatewayEnvelope {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let (request_id, generation, kind, extra_fields) = match self {
+            Self::Started {
+                request_id,
+                generation,
+            } => (request_id, generation, "started", 0),
+            Self::Delta {
+                request_id,
+                generation,
+                ..
+            } => (request_id, generation, "delta", 1),
+            Self::Completed {
+                request_id,
+                generation,
+            } => (request_id, generation, "completed", 0),
+            Self::Cancelled {
+                request_id,
+                generation,
+            } => (request_id, generation, "cancelled", 0),
+            Self::Failed {
+                request_id,
+                generation,
+                ..
+            } => (request_id, generation, "failed", 2),
+        };
+        let mut envelope = serializer.serialize_struct("GatewayEnvelope", 3 + extra_fields)?;
+        envelope.serialize_field("request_id", request_id)?;
+        envelope.serialize_field("generation", generation)?;
+        envelope.serialize_field("kind", kind)?;
+        match self {
+            Self::Delta { text, .. } => envelope.serialize_field("text", text)?,
+            Self::Failed { code, message, .. } => {
+                envelope.serialize_field("code", code)?;
+                envelope.serialize_field("message", message)?;
+            }
+            _ => {}
+        }
+        envelope.end()
+    }
 }
 
 impl GatewayEnvelope {
@@ -162,15 +254,26 @@ impl GatewayEnvelope {
 #[derive(Clone)]
 pub struct GatewayCancel {
     cancelled: Arc<AtomicBool>,
+    stream_abort: Arc<Mutex<Option<Arc<dyn StreamAbort>>>>,
 }
 
 impl GatewayCancel {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(abort) = self.stream_abort.lock().unwrap().as_ref() {
+            abort.abort();
+        }
     }
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn attach_stream(&self, abort: Arc<dyn StreamAbort>) {
+        *self.stream_abort.lock().unwrap() = Some(Arc::clone(&abort));
+        if self.is_cancelled() {
+            abort.abort();
+        }
     }
 }
 
@@ -183,7 +286,13 @@ pub struct GatewayRun {
 pub struct CodexGateway<A, H> {
     auth: Arc<A>,
     http: Arc<H>,
-    busy: Arc<AtomicBool>,
+    state: Arc<Mutex<GatewayState>>,
+}
+
+#[derive(Default)]
+struct GatewayState {
+    busy: bool,
+    generation: u64,
 }
 
 impl<A, H> CodexGateway<A, H> {
@@ -191,7 +300,7 @@ impl<A, H> CodexGateway<A, H> {
         Self {
             auth: Arc::new(auth),
             http: Arc::new(http),
-            busy: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(GatewayState::default())),
         }
     }
 }
@@ -205,24 +314,34 @@ where
         let (sender, receiver) = mpsc::channel();
         let cancel = GatewayCancel {
             cancelled: Arc::new(AtomicBool::new(false)),
+            stream_abort: Arc::new(Mutex::new(None)),
         };
 
-        if self
-            .busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            let _ = sender.send(failed(&request.request_id, 0, "busy"));
-            return GatewayRun { cancel, receiver };
-        }
+        let generation = {
+            let mut state = self.state.lock().unwrap();
+            if state.busy {
+                let _ = sender.send(failed(&request.request_id, state.generation, "busy"));
+                return GatewayRun { cancel, receiver };
+            }
+            state.busy = true;
+            state.generation += 1;
+            state.generation
+        };
 
         let auth = Arc::clone(&self.auth);
         let http = Arc::clone(&self.http);
-        let busy = Arc::clone(&self.busy);
+        let state = Arc::clone(&self.state);
         let worker_cancel = cancel.clone();
         thread::spawn(move || {
-            run_generation(auth.as_ref(), http.as_ref(), request, worker_cancel, sender);
-            busy.store(false, Ordering::SeqCst);
+            run_generation(
+                auth.as_ref(),
+                http.as_ref(),
+                request,
+                generation,
+                worker_cancel,
+                sender,
+            );
+            state.lock().unwrap().busy = false;
         });
 
         GatewayRun { cancel, receiver }
@@ -233,6 +352,7 @@ fn run_generation<A, H>(
     auth: &A,
     http: &H,
     request: GatewayRequest,
+    generation: u64,
     cancel: GatewayCancel,
     sender: Sender<GatewayEnvelope>,
 ) where
@@ -240,14 +360,14 @@ fn run_generation<A, H>(
     H: HttpTransport,
 {
     if cancel.is_cancelled() {
-        let _ = sender.send(cancelled(&request.request_id, 0));
+        let _ = sender.send(cancelled(&request.request_id, generation));
         return;
     }
 
     let first_credential = match auth.refresh_if_needed() {
         Ok(credential) => credential,
         Err(error) => {
-            let _ = sender.send(failed(&request.request_id, 0, error.code()));
+            let _ = sender.send(failed(&request.request_id, generation, error.code()));
             return;
         }
     };
@@ -258,11 +378,7 @@ fn run_generation<A, H>(
             let refreshed = match auth.force_refresh() {
                 Ok(credential) => credential,
                 Err(error) => {
-                    let _ = sender.send(failed(
-                        &request.request_id,
-                        first_credential.generation,
-                        error.code(),
-                    ));
+                    let _ = sender.send(failed(&request.request_id, generation, error.code()));
                     return;
                 }
             };
@@ -270,16 +386,12 @@ fn run_generation<A, H>(
             match http.post(retry) {
                 Ok(response) if response.status == 401 => {
                     let _ = auth.invalidate();
-                    let _ = sender.send(failed(
-                        &request.request_id,
-                        refreshed.generation,
-                        "reauth_required",
-                    ));
+                    let _ = sender.send(failed(&request.request_id, generation, "reauth_required"));
                 }
-                result => handle_http_result(result, request, refreshed, cancel, sender),
+                result => handle_http_result(result, request, generation, cancel, sender),
             }
         }
-        result => handle_http_result(result, request, first_credential, cancel, sender),
+        result => handle_http_result(result, request, generation, cancel, sender),
     }
 }
 
@@ -306,12 +418,12 @@ fn build_http_request(request: &GatewayRequest, credential: &GatewayCredential) 
         ],
         body: json!({
             "model": request.model.as_deref().unwrap_or(DEFAULT_MODEL),
-            "instructions": &request.instructions,
+            "instructions": CODEX_INSTRUCTIONS,
             "input": [{
                 "role": "user",
                 "content": [{
                     "type": "input_text",
-                    "text": &request.input_text
+                    "text": &request.prompt
                 }]
             }],
             "stream": true,
@@ -323,7 +435,7 @@ fn build_http_request(request: &GatewayRequest, credential: &GatewayCredential) 
 fn handle_http_result(
     result: Result<HttpResponse, TransportError>,
     request: GatewayRequest,
-    credential: GatewayCredential,
+    generation: u64,
     cancel: GatewayCancel,
     sender: Sender<GatewayEnvelope>,
 ) {
@@ -331,44 +443,52 @@ fn handle_http_result(
         Err(TransportError::Timeout | TransportError::Temporary) => {
             let _ = sender.send(failed(
                 &request.request_id,
-                credential.generation,
+                generation,
                 "temporarily_unavailable",
             ));
+        }
+        Err(TransportError::Cancelled) => {
+            let _ = sender.send(cancelled(&request.request_id, generation));
         }
         Ok(response) if response.status == 429 || response.status >= 500 => {
             let _ = sender.send(failed(
                 &request.request_id,
-                credential.generation,
+                generation,
                 "temporarily_unavailable",
             ));
         }
         Ok(response) if (400..500).contains(&response.status) => {
             let _ = sender.send(failed(
                 &request.request_id,
-                credential.generation,
+                generation,
                 "provider_request_failed",
             ));
         }
-        Ok(response) => stream_response(response, request, credential, cancel, sender),
+        Ok(response) => stream_response(response, request, generation, cancel, sender),
     }
 }
 
 fn stream_response(
     mut response: HttpResponse,
     request: GatewayRequest,
-    credential: GatewayCredential,
+    generation: u64,
     cancel: GatewayCancel,
     sender: Sender<GatewayEnvelope>,
 ) {
+    cancel.attach_stream(Arc::clone(&response.abort));
+    if cancel.is_cancelled() {
+        let _ = sender.send(cancelled(&request.request_id, generation));
+        return;
+    }
     let _ = sender.send(GatewayEnvelope::Started {
         request_id: request.request_id.clone(),
-        generation: credential.generation,
+        generation,
     });
 
     let mut frame = SseFrame::default();
     loop {
         if cancel.is_cancelled() {
-            let _ = sender.send(cancelled(&request.request_id, credential.generation));
+            let _ = sender.send(cancelled(&request.request_id, generation));
             return;
         }
 
@@ -378,22 +498,25 @@ fn stream_response(
             Err(TransportError::Timeout | TransportError::Temporary) => {
                 let _ = sender.send(failed(
                     &request.request_id,
-                    credential.generation,
+                    generation,
                     "temporarily_unavailable",
                 ));
+                return;
+            }
+            Err(TransportError::Cancelled) => {
+                let _ = sender.send(cancelled(&request.request_id, generation));
                 return;
             }
         };
 
         if cancel.is_cancelled() {
-            let _ = sender.send(cancelled(&request.request_id, credential.generation));
+            let _ = sender.send(cancelled(&request.request_id, generation));
             return;
         }
 
         if line.is_empty() {
             if !frame.is_empty()
-                && handle_frame(&frame, &request.request_id, credential.generation, &sender)
-                    .is_terminal()
+                && handle_frame(&frame, &request.request_id, generation, &sender).is_terminal()
             {
                 return;
             }
@@ -409,15 +532,11 @@ fn stream_response(
     }
 
     if !frame.is_empty()
-        && handle_frame(&frame, &request.request_id, credential.generation, &sender).is_terminal()
+        && handle_frame(&frame, &request.request_id, generation, &sender).is_terminal()
     {
         return;
     }
-    let _ = sender.send(failed(
-        &request.request_id,
-        credential.generation,
-        "stream_incomplete",
-    ));
+    let _ = sender.send(failed(&request.request_id, generation, "stream_incomplete"));
 }
 
 #[derive(Default)]
@@ -480,7 +599,7 @@ fn handle_frame(
             let _ = sender.send(GatewayEnvelope::Delta {
                 request_id: request_id.to_string(),
                 generation,
-                delta: delta.to_string(),
+                text: delta.to_string(),
             });
             FrameOutcome::Continue
         }
@@ -513,6 +632,19 @@ fn failed(request_id: &str, generation: u64, code: &str) -> GatewayEnvelope {
         request_id: request_id.to_string(),
         generation,
         code: code.to_string(),
+        message: error_message(code).to_string(),
+    }
+}
+
+fn error_message(code: &str) -> &str {
+    match code {
+        "busy" => "Another prompt is already running.",
+        "reauth_required" => "Sign in to ChatGPT again.",
+        "temporarily_unavailable" => "ChatGPT is temporarily unavailable.",
+        "provider_request_failed" => "ChatGPT rejected the request.",
+        "stream_incomplete" => "The response stream ended before completion.",
+        "malformed" => "The response stream was malformed.",
+        _ => "The Codex request failed.",
     }
 }
 

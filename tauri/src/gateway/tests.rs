@@ -104,6 +104,12 @@ struct VecSse {
     lines: VecDeque<Result<String, TransportError>>,
 }
 
+struct NoopAbort;
+
+impl StreamAbort for NoopAbort {
+    fn abort(&self) {}
+}
+
 impl SseStream for VecSse {
     fn next_line(&mut self) -> Result<Option<String>, TransportError> {
         self.lines.pop_front().transpose()
@@ -129,6 +135,12 @@ impl StreamGate {
         let (lock, cv) = &*self.release;
         *lock.lock().unwrap() = true;
         cv.notify_all();
+    }
+}
+
+impl StreamAbort for StreamGate {
+    fn abort(&self) {
+        self.release();
     }
 }
 
@@ -163,6 +175,7 @@ fn response(status: u16, lines: &[&str]) -> HttpResponse {
         stream: Box::new(VecSse {
             lines: lines.iter().map(|line| Ok((*line).to_string())).collect(),
         }),
+        abort: Arc::new(NoopAbort),
     }
 }
 
@@ -181,6 +194,7 @@ fn pausing_response(
                 pause_before_line,
                 gate: gate.clone(),
             }),
+            abort: Arc::new(gate.clone()),
         },
         gate,
     )
@@ -197,8 +211,7 @@ fn cred(token: &str, generation: u64) -> GatewayCredential {
 fn request() -> GatewayRequest {
     GatewayRequest {
         request_id: "req_abc".to_string(),
-        instructions: "teach clearly".to_string(),
-        input_text: "explain rust ownership".to_string(),
+        prompt: "explain rust ownership".to_string(),
         model: None,
     }
 }
@@ -240,11 +253,11 @@ fn sends_exact_codex_headers_and_minimal_body_without_credentials() {
         vec![
             GatewayEnvelope::Started {
                 request_id: "req_abc".to_string(),
-                generation: 7,
+                generation: 1,
             },
             GatewayEnvelope::Completed {
                 request_id: "req_abc".to_string(),
-                generation: 7,
+                generation: 1,
             },
         ]
     );
@@ -273,7 +286,7 @@ fn sends_exact_codex_headers_and_minimal_body_without_credentials() {
         sent[0].body,
         json!({
             "model": DEFAULT_MODEL,
-            "instructions": "teach clearly",
+            "instructions": "You are Codex.",
             "input": [{
                 "role": "user",
                 "content": [{
@@ -307,6 +320,72 @@ fn uses_request_model_when_present() {
 }
 
 #[test]
+fn accepted_prompts_get_monotonic_generations_independent_of_credentials() {
+    let auth = MockAuth::new(vec![cred("token", 77), cred("token", 77)], vec![]);
+    let http = MockHttp::new(vec![
+        Ok(response(
+            200,
+            &["event: response.completed", "data: {}", ""],
+        )),
+        Ok(response(
+            200,
+            &["event: response.completed", "data: {}", ""],
+        )),
+    ]);
+    let gateway = CodexGateway::new(auth, http);
+
+    let first = collect(gateway.start(request()));
+    let second = collect(gateway.start(GatewayRequest {
+        request_id: "req_second".to_string(),
+        ..request()
+    }));
+
+    assert_eq!(
+        first,
+        vec![
+            GatewayEnvelope::Started {
+                request_id: "req_abc".to_string(),
+                generation: 1,
+            },
+            GatewayEnvelope::Completed {
+                request_id: "req_abc".to_string(),
+                generation: 1,
+            },
+        ]
+    );
+    assert_eq!(
+        second,
+        vec![
+            GatewayEnvelope::Started {
+                request_id: "req_second".to_string(),
+                generation: 2,
+            },
+            GatewayEnvelope::Completed {
+                request_id: "req_second".to_string(),
+                generation: 2,
+            },
+        ]
+    );
+}
+
+#[test]
+fn serializes_channel_envelopes_with_exact_contract_fields_and_order() {
+    assert_eq!(
+        serde_json::to_string(&GatewayEnvelope::Delta {
+            request_id: "req_abc".to_string(),
+            generation: 3,
+            text: "hello".to_string(),
+        })
+        .unwrap(),
+        r#"{"request_id":"req_abc","generation":3,"kind":"delta","text":"hello"}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&failed("req_abc", 3, "stream_incomplete")).unwrap(),
+        r#"{"request_id":"req_abc","generation":3,"kind":"failed","code":"stream_incomplete","message":"The response stream ended before completion."}"#
+    );
+}
+
+#[test]
 fn retries_once_after_first_401_with_forced_refresh_then_preserves_request_body() {
     let auth = MockAuth::new(vec![cred("expired", 1)], vec![cred("fresh", 2)]);
     let http = MockHttp::new(vec![
@@ -325,11 +404,11 @@ fn retries_once_after_first_401_with_forced_refresh_then_preserves_request_body(
         vec![
             GatewayEnvelope::Started {
                 request_id: "req_abc".to_string(),
-                generation: 2,
+                generation: 1,
             },
             GatewayEnvelope::Completed {
                 request_id: "req_abc".to_string(),
-                generation: 2,
+                generation: 1,
             },
         ]
     );
@@ -378,8 +457,9 @@ fn second_401_invalidates_credentials_and_requires_reauth_without_more_retries()
         got,
         vec![GatewayEnvelope::Failed {
             request_id: "req_abc".to_string(),
-            generation: 2,
+            generation: 1,
             code: "reauth_required".to_string(),
+            message: "Sign in to ChatGPT again.".to_string(),
         }]
     );
     assert_eq!(http.requests().len(), 2);
@@ -412,8 +492,9 @@ fn maps_status_and_timeout_failures_without_provider_fallback_or_retry() {
             got,
             vec![GatewayEnvelope::Failed {
                 request_id: "req_abc".to_string(),
-                generation: 5,
+                generation: 1,
                 code: want_code.to_string(),
+                message: error_message(want_code).to_string(),
             }],
             "{case}"
         );
@@ -439,16 +520,16 @@ fn parses_sse_delta_completed_error_failed_malformed_and_incomplete() {
             vec![
                 GatewayEnvelope::Started {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                 },
                 GatewayEnvelope::Delta {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
-                    delta: "hi".to_string(),
+                    generation: 1,
+                    text: "hi".to_string(),
                 },
                 GatewayEnvelope::Completed {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                 },
             ],
         ),
@@ -463,16 +544,16 @@ fn parses_sse_delta_completed_error_failed_malformed_and_incomplete() {
             vec![
                 GatewayEnvelope::Started {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                 },
                 GatewayEnvelope::Delta {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
-                    delta: "hello".to_string(),
+                    generation: 1,
+                    text: "hello".to_string(),
                 },
                 GatewayEnvelope::Completed {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                 },
             ],
         ),
@@ -482,12 +563,13 @@ fn parses_sse_delta_completed_error_failed_malformed_and_incomplete() {
             vec![
                 GatewayEnvelope::Started {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                 },
                 GatewayEnvelope::Failed {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                     code: "bad_gateway".to_string(),
+                    message: "The Codex request failed.".to_string(),
                 },
             ],
         ),
@@ -500,12 +582,13 @@ fn parses_sse_delta_completed_error_failed_malformed_and_incomplete() {
             vec![
                 GatewayEnvelope::Started {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                 },
                 GatewayEnvelope::Failed {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                     code: "provider_down".to_string(),
+                    message: "The Codex request failed.".to_string(),
                 },
             ],
         ),
@@ -515,12 +598,13 @@ fn parses_sse_delta_completed_error_failed_malformed_and_incomplete() {
             vec![
                 GatewayEnvelope::Started {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                 },
                 GatewayEnvelope::Failed {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                     code: "malformed".to_string(),
+                    message: "The response stream was malformed.".to_string(),
                 },
             ],
         ),
@@ -530,12 +614,13 @@ fn parses_sse_delta_completed_error_failed_malformed_and_incomplete() {
             vec![
                 GatewayEnvelope::Started {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                 },
                 GatewayEnvelope::Failed {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                     code: "stream_incomplete".to_string(),
+                    message: "The response stream ended before completion.".to_string(),
                 },
             ],
         ),
@@ -549,17 +634,18 @@ fn parses_sse_delta_completed_error_failed_malformed_and_incomplete() {
             vec![
                 GatewayEnvelope::Started {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                 },
                 GatewayEnvelope::Delta {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
-                    delta: "hi".to_string(),
+                    generation: 1,
+                    text: "hi".to_string(),
                 },
                 GatewayEnvelope::Failed {
                     request_id: "req_abc".to_string(),
-                    generation: 4,
+                    generation: 1,
                     code: "stream_incomplete".to_string(),
+                    message: "The response stream ended before completion.".to_string(),
                 },
             ],
         ),
@@ -595,8 +681,9 @@ fn second_prompt_gets_busy_while_first_generation_is_preserved() {
         busy,
         vec![GatewayEnvelope::Failed {
             request_id: "req_second".to_string(),
-            generation: 0,
+            generation: 1,
             code: "busy".to_string(),
+            message: "Another prompt is already running.".to_string(),
         }]
     );
 
@@ -606,18 +693,18 @@ fn second_prompt_gets_busy_while_first_generation_is_preserved() {
         vec![
             GatewayEnvelope::Started {
                 request_id: "req_abc".to_string(),
-                generation: 9,
+                generation: 1,
             },
             GatewayEnvelope::Completed {
                 request_id: "req_abc".to_string(),
-                generation: 9,
+                generation: 1,
             },
         ]
     );
 }
 
 #[test]
-fn cancellation_emits_exactly_one_cancelled_terminal_without_losing_generation() {
+fn cancellation_aborts_the_stream_and_emits_exactly_one_cancelled_terminal() {
     let auth = MockAuth::new(vec![cred("token", 11)], vec![]);
     let (response, gate) = pausing_response(
         200,
@@ -642,25 +729,26 @@ fn cancellation_emits_exactly_one_cancelled_terminal_without_losing_generation()
         run.receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
         GatewayEnvelope::Started {
             request_id: "req_abc".to_string(),
-            generation: 11,
+            generation: 1,
         }
     );
     assert_eq!(
         run.receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
         GatewayEnvelope::Delta {
             request_id: "req_abc".to_string(),
-            generation: 11,
-            delta: "first".to_string(),
+            generation: 1,
+            text: "first".to_string(),
         }
     );
     gate.wait_until_paused();
     run.cancel.cancel();
+    let cancelled = run.receiver.recv_timeout(Duration::from_millis(100));
     gate.release();
     assert_eq!(
-        run.receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+        cancelled.unwrap(),
         GatewayEnvelope::Cancelled {
             request_id: "req_abc".to_string(),
-            generation: 11,
+            generation: 1,
         }
     );
     assert!(run
@@ -682,8 +770,9 @@ fn auth_error_and_envelopes_never_leak_raw_credentials() {
         got,
         vec![GatewayEnvelope::Failed {
             request_id: "req_abc".to_string(),
-            generation: 0,
+            generation: 1,
             code: "reauth_required".to_string(),
+            message: "Sign in to ChatGPT again.".to_string(),
         }]
     );
     assert!(!json.contains("access"));
