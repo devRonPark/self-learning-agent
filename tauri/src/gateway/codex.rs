@@ -17,7 +17,8 @@ use std::{
 pub const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 pub const DEFAULT_MODEL: &str = "gpt-5.4";
 const CODEX_INSTRUCTIONS: &str = "You are Codex.";
-const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(1);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GatewayRequest {
@@ -91,6 +92,7 @@ pub struct UreqHttpTransport;
 impl HttpTransport for UreqHttpTransport {
     fn post(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         let agent = ureq::AgentBuilder::new()
+            .timeout_connect(CONNECT_TIMEOUT)
             .timeout_read(STREAM_READ_TIMEOUT)
             .build();
         let mut call = agent.post(request.url);
@@ -103,7 +105,14 @@ impl HttpTransport for UreqHttpTransport {
             Err(ureq::Error::Status(status, response)) => {
                 Ok(line_response(status, response.into_reader()))
             }
-            Err(ureq::Error::Transport(_)) => Err(TransportError::Temporary),
+            Err(ureq::Error::Transport(error)) => {
+                log::warn!(
+                    "Codex transport error kind={} message={:?}",
+                    error.kind(),
+                    error.message()
+                );
+                Err(TransportError::Temporary)
+            }
         }
     }
 }
@@ -471,27 +480,38 @@ fn handle_http_result(
 ) {
     match result {
         Err(TransportError::Timeout | TransportError::Temporary) => {
-            emitter.send(failed(
+            log::warn!("Codex request transport failed before response");
+            emitter.send(failed_with_message(
                 &request.request_id,
                 generation,
                 "temporarily_unavailable",
+                "Could not reach ChatGPT before streaming started. Check the network connection and retry.",
             ));
         }
         Err(TransportError::Cancelled) => {
             emitter.send(cancelled(&request.request_id, generation));
         }
         Ok(response) if response.status == 429 || response.status >= 500 => {
-            emitter.send(failed(
+            log::warn!("Codex request returned HTTP {}", response.status);
+            let message = if response.status == 429 {
+                "ChatGPT rate limit reached (HTTP 429). Please retry later."
+            } else {
+                "ChatGPT server error. Please retry later."
+            };
+            emitter.send(failed_with_message(
                 &request.request_id,
                 generation,
                 "temporarily_unavailable",
+                message,
             ));
         }
         Ok(response) if (400..500).contains(&response.status) => {
-            emitter.send(failed(
+            log::warn!("Codex request returned HTTP {}", response.status);
+            emitter.send(failed_with_message(
                 &request.request_id,
                 generation,
                 "provider_request_failed",
+                "ChatGPT rejected the request. Check the selected model and account access.",
             ));
         }
         Ok(response) => stream_response(response, request, generation, cancel, emitter),
@@ -526,10 +546,12 @@ fn stream_response(
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(TransportError::Timeout | TransportError::Temporary) => {
-                emitter.send(failed(
+                log::warn!("Codex response stream interrupted");
+                emitter.send(failed_with_message(
                     &request.request_id,
                     generation,
                     "temporarily_unavailable",
+                    "ChatGPT response streaming was interrupted. Please retry.",
                 ));
                 return;
             }
@@ -658,11 +680,20 @@ fn error_code(value: &Value) -> &str {
 }
 
 pub(crate) fn failed(request_id: &str, generation: u64, code: &str) -> GatewayEnvelope {
+    failed_with_message(request_id, generation, code, error_message(code))
+}
+
+fn failed_with_message(
+    request_id: &str,
+    generation: u64,
+    code: &str,
+    message: &str,
+) -> GatewayEnvelope {
     GatewayEnvelope::Failed {
         request_id: request_id.to_string(),
         generation,
         code: code.to_string(),
-        message: error_message(code).to_string(),
+        message: message.to_string(),
     }
 }
 

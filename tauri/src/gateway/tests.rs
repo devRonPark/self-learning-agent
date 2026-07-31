@@ -487,6 +487,14 @@ fn maps_status_and_timeout_failures_without_provider_fallback_or_retry() {
         let gateway = CodexGateway::new(auth, http.clone());
 
         let got = collect(gateway.start(request()));
+        let want_message = match case {
+            "429" => "ChatGPT rate limit reached (HTTP 429). Please retry later.",
+            "500" => "ChatGPT server error. Please retry later.",
+            "timeout" => {
+                "Could not reach ChatGPT before streaming started. Check the network connection and retry."
+            }
+            _ => "ChatGPT rejected the request. Check the selected model and account access.",
+        };
 
         assert_eq!(
             got,
@@ -494,7 +502,7 @@ fn maps_status_and_timeout_failures_without_provider_fallback_or_retry() {
                 request_id: "req_abc".to_string(),
                 generation: 1,
                 code: want_code.to_string(),
-                message: error_message(want_code).to_string(),
+                message: want_message.to_string(),
             }],
             "{case}"
         );

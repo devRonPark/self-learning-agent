@@ -128,7 +128,16 @@ function ChatGptSpike() {
       }
       setResponse("")
       const channel = new Channel<GatewayEnvelope>()
-      channel.onmessage = (event) => {
+      let acceptedRequestId: string | null = null
+      const earlyEvents: GatewayEnvelope[] = []
+
+      const consumeEvent = (event: GatewayEnvelope) => {
+        if (acceptedRequestId === null) {
+          earlyEvents.push(event)
+          return
+        }
+        if (event.request_id !== acceptedRequestId) return
+
         if (event.kind === "started") {
           activeStream.current = {
             requestId: event.request_id,
@@ -139,11 +148,11 @@ function ChatGptSpike() {
         }
 
         const active = activeStream.current
-        if (
-          !active ||
-          active.requestId !== event.request_id ||
-          active.generation !== event.generation
-        ) {
+        if (!active || active.generation !== event.generation) {
+          if (event.kind === "failed") {
+            setRequestId(null)
+            setError(event.message)
+          }
           return
         }
 
@@ -159,12 +168,15 @@ function ChatGptSpike() {
           setError(event.message)
         }
       }
+      channel.onmessage = consumeEvent
       const id = await invoke<string>("start_codex_prompt", {
         prompt: prompt.trim(),
         model: null,
         onEvent: channel,
       })
+      acceptedRequestId = id
       setRequestId(id)
+      for (const event of earlyEvents) consumeEvent(event)
     })
 
   const cancelPrompt = () =>

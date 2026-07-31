@@ -16,13 +16,13 @@
 - 지금 해결하지 않은 이유: 테스트 전략과 첫 제품 domain이 아직 구현되지 않았으며 이번 범위는 문서 작성이다.
 - 가능한 방향: migration·계약·Provider 전송 범위·sidecar lifecycle을 우선하는 자동 test를 추가한다.
 
-## Provider와 학습 Workflow가 아직 구현되지 않음
+## Provider와 학습 Workflow의 범위가 분리되어 있음
 
 - 조건: 현재 branch의 제품 기능을 판단할 때.
-- 증상: ChatGPT OAuth, OS Credential backend, Provider 선택, Model Gateway, LearningSession·Question·Answer가 코드에 없다.
-- 영향: 현재 template 화면을 제품 완성으로 오인하거나, 인증·Provider·학습 data 경계를 구현 근거 없이 확정할 수 있다.
-- 지금 해결하지 않은 이유: migration은 코드를 바꾸지 않으며, 이후 구현 순서와 세부 API 계약이 남아 있다.
-- 가능한 방향: 먼저 Credential 저장·Provider 선택·최소 학습 schema의 세 경계를 설계한 뒤 단계별 migration과 test를 추가한다.
+- 증상: ChatGPT OAuth, OS Credential backend, Provider 선택, Model Gateway는 Spike branch에 구현되어 있고, LearningSession·Question·Answer는 아직 없다.
+- 영향: Spike의 Provider 검증을 학습 제품 완성으로 오인할 수 있다.
+- 지금 해결하지 않은 이유: 승인된 Spike 범위에서 SQLite metadata, 학습 schema, Agent 기능은 의도적으로 제외했다.
+- 가능한 방향: Spike 완료 후 별도 범위에서 학습 schema와 Workflow를 설계한다.
 
 ## OpenAPI 산출물과 route 변경 가능성
 
@@ -72,10 +72,10 @@
 - 지금 해결하지 않은 이유: 시스템 패키지 설치 권한이 없고, Linux native dependency를 Spike 범위에 추가하지 않는다. OS Credential과 최종 개발 빌드의 검증 대상은 Windows 10/11이다.
 - 가능한 방향: Windows MSVC 환경에서 `cargo test`/`cargo check`를 실행하거나, 별도 권한으로 WSL native development packages를 준비한 뒤 동일 명령을 재실행한다.
 
-## Windows 실제 계정 증거 미수집
+## Windows 실제 계정 증거 일부 미수집
 
 - 조건: WSL 작업 환경에서 Spike를 검증할 때.
-- 증상: Windows Credential Manager, 브라우저 OAuth callback, 앱 재시작 복원, 실제 Codex Streaming, logout 후 Credential 제거를 실행할 수 없다.
-- 영향: Windows Rust 자동 테스트 65개는 통과했지만, 코드·Mock·프런트엔드 build 증거만으로는 승인된 실제 계정 완료 증거 전체를 충족하지 못한다.
-- 지금 해결하지 않은 이유: 현재 세션은 WSL 우선 검증 단계이며 Windows 10/11 native 환경이 필요하다.
-- 가능한 방향: Windows에서 FastAPI health prerequisite와 Tauri dev build를 실행하고 수동 증거를 첨부한다.
+- 증상: Windows Credential Manager 저장, 브라우저 OAuth callback, 실제 Codex Streaming은 확인했지만 앱 재시작 복원과 logout 후 Credential 제거의 별도 기록은 아직 없다.
+- 영향: 승인된 실제 계정 완료 증거 전체를 아직 충족했다고 볼 수 없다.
+- 지금 해결하지 않은 이유: 해당 두 시나리오의 수동 실행 기록이 아직 수집되지 않았다.
+- 가능한 방향: Windows에서 앱을 재시작해 Refresh/연결 검증 후 connected 상태를 확인하고, logout 뒤 Credential Manager의 두 슬롯이 제거되는지 기록한다.
