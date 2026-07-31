@@ -1,3 +1,5 @@
+pub mod auth;
+
 mod config;
 mod socket_server;
 
