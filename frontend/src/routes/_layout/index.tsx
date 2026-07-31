@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core"
 import { listen, type UnlistenFn } from "@tauri-apps/api/event"
 import { createFileRoute } from "@tanstack/react-router"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 
@@ -32,17 +32,17 @@ type AuthStatus = {
 }
 
 type GatewayEnvelope =
-  | { type: "started"; request_id: string; generation: number }
+  | { kind: "started"; request_id: string; generation: number }
   | {
-      type: "delta"
+      kind: "delta"
       request_id: string
       generation: number
       text: string
     }
-  | { type: "completed"; request_id: string; generation: number }
-  | { type: "cancelled"; request_id: string; generation: number }
+  | { kind: "completed"; request_id: string; generation: number }
+  | { kind: "cancelled"; request_id: string; generation: number }
   | {
-      type: "failed"
+      kind: "failed"
       request_id: string
       generation: number
       code: string
@@ -67,6 +67,7 @@ function ChatGptSpike() {
   const [response, setResponse] = useState("")
   const [requestId, setRequestId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const activeStream = useRef<{ requestId: string; generation: number } | null>(null)
 
   useEffect(() => {
     if (!isTauri()) {
@@ -109,6 +110,8 @@ function ChatGptSpike() {
     run(async () => {
       const next = await invoke<AuthStatus>("logout")
       setStatus(next)
+      activeStream.current = null
+      setRequestId(null)
       setResponse("")
     })
 
@@ -121,11 +124,31 @@ function ChatGptSpike() {
       setResponse("")
       const channel = new Channel<GatewayEnvelope>()
       channel.onmessage = (event) => {
-        if (event.type === "delta") setResponse((current) => current + event.text)
-        if (event.type === "completed" || event.type === "cancelled") {
+        if (event.kind === "started") {
+          activeStream.current = {
+            requestId: event.request_id,
+            generation: event.generation,
+          }
+          setRequestId(event.request_id)
+          return
+        }
+
+        const active = activeStream.current
+        if (
+          !active ||
+          active.requestId !== event.request_id ||
+          active.generation !== event.generation
+        ) {
+          return
+        }
+
+        if (event.kind === "delta") setResponse((current) => current + event.text)
+        if (event.kind === "completed" || event.kind === "cancelled") {
+          activeStream.current = null
           setRequestId(null)
         }
-        if (event.type === "failed") {
+        if (event.kind === "failed") {
+          activeStream.current = null
           setRequestId(null)
           setError(event.message)
         }
@@ -142,6 +165,7 @@ function ChatGptSpike() {
     requestId
       ? run(async () => {
           await invoke("cancel_codex_prompt", { requestId })
+          activeStream.current = null
           setRequestId(null)
         })
       : undefined
