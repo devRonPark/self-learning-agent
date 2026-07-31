@@ -34,7 +34,7 @@ impl AuthError {
         }
     }
 
-    fn token_exchange_failed() -> Self {
+    pub(crate) fn token_exchange_failed() -> Self {
         Self {
             code: AuthErrorCode::TokenExchangeFailed,
             message: "OAuth token exchange failed. Please retry the connection.".to_string(),
@@ -257,6 +257,14 @@ impl PendingOAuth {
 
     pub fn active_generation(&self) -> Option<u64> {
         self.active.as_ref().map(|active| active.attempt.generation)
+    }
+
+    pub fn next_generation(&self) -> u64 {
+        self.next_generation.saturating_add(1)
+    }
+
+    pub fn cancel_active(&mut self) {
+        let _ = self.active.take();
     }
 }
 

@@ -101,6 +101,8 @@ pub struct RefreshOutcome {
     pub refreshed: bool,
     pub account_id: String,
     pub expires_at_unix_seconds: i64,
+    pub(crate) access_token: String,
+    pub(crate) generation: u64,
 }
 
 pub struct TokenLifecycle<B, R, V, C> {
@@ -248,6 +250,8 @@ fn outcome(record: CredentialRecord, refreshed: bool) -> RefreshOutcome {
         refreshed,
         account_id: record.account_id,
         expires_at_unix_seconds: record.expires_at_unix_seconds,
+        access_token: record.access_token,
+        generation: record.generation,
     }
 }
 
