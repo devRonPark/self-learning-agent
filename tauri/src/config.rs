@@ -42,6 +42,11 @@ impl Settings {
         cfg!(debug_assertions)
     }
 
+    #[cfg(debug_assertions)]
+    pub fn is_e2e_mode() -> bool {
+        std::env::var("SELF_LEARNING_E2E").as_deref() == Ok("1")
+    }
+
     pub fn backend_url(&self) -> String {
         format!("http://{}:{}", self.host, self.port)
     }

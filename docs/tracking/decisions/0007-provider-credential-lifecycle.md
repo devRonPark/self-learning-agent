@@ -14,4 +14,4 @@
 
 ## 영향
 
-Tauri/Rust가 상태 전이, Refresh, OS 저장소, 폐기를 소유해야 하며 Python Agent·ADK는 비밀값을 보유하지 않는다. SQLite metadata와 감사 기록에는 원문 Credential·Prompt·응답을 넣을 수 없다. 현재 코드에는 이 lifecycle이 구현되어 있지 않다.
+Tauri/Rust가 상태 전이, Refresh, OS 저장소, 폐기를 소유해야 하며 Python Agent·ADK는 비밀값을 보유하지 않는다. SQLite metadata와 감사 기록에는 원문 Credential·Prompt·응답을 넣을 수 없다. 현재 ChatGPT OAuth Spike는 복원 후 models 인증 Probe를 수행하고, Probe 401·손상·읽기 불가 Credential을 정리한다. 정리 실패는 `credential_delete_failed`로 보존해 다음 `get_auth_status` 호출에서 반환하며, `AuthStatus` schema에 비밀값이나 별도 영구 오류 필드를 추가하지 않는다.

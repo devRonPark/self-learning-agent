@@ -53,6 +53,12 @@ Tauri readiness는 두 번째 endpoint의 HTTP 200과 body를 사용한다. `win
 
 `POST /api/v1/window`은 `{ "action": "toggle" | "maximize" | "restore" | "unmaximize" }` 형태의 JSON을 받아 runtime directory의 `tauri-fastapi.sock`으로 Tauri에 창 상태를 요청한다. 현재 input schema는 action을 일반 문자열로 받으므로 허용 값 검증은 socket 응답에서 일어난다. 성공 시 200과 `status/message` JSON을 반환한다. socket 파일 부재나 연결 거부는 503, timeout은 504, 성공이 아닌 socket 응답은 현재 500으로 변환된다. 이 endpoint는 local window control용이며 학습 domain 계약으로 사용하지 않는다.
 
+## Tauri Provider command 계약
+
+`get_auth_status`는 비밀값 없는 `AuthStatus`를 반환한다. `persistent_state`는 `disconnected`, `connected`, `temporarily_unavailable`, `reauth_required` 중 하나이며 `execution_state`는 `idle`, `connecting`, `restoring`, `refreshing`, `streaming`, `cancelling` 중 하나다. Access Token·Refresh Token·Authorization Code·PKCE verifier는 이 응답과 `provider-status-changed` Event에 포함되지 않는다.
+
+앱 복원은 Credential 존재나 Refresh 성공만으로 connected가 되지 않고 ChatGPT models 인증 Probe 성공을 요구한다. Probe 401 또는 Credential cleanup이 실패하면 `get_auth_status`가 한 번 `AppError`를 반환하며, cleanup 실패 code는 `credential_delete_failed`다. React는 Tauri command 오류를 사용자에게 표시하고 Credential 원문을 저장하지 않는다. `sidecar-error` Event는 setup 이후 lifecycle 오류에 사용하며 startup health 실패에는 발행하지 않는다.
+
 ## 향후 제품 계약의 경계
 
 학습 Session·Question·Answer, Provider 연결 metadata, Provider 선택과 실행 기록 endpoint는 아직 구현되지 않았으므로 현재 계약이 아니다. 구현할 때 화면은 local API 소비자이고, 원문 Credential과 SQLite 파일은 소비자 계약에 포함하지 않는다. Provider 호출 실패는 선택된 Provider의 실패로 반환하고 다른 Provider의 성공 응답으로 바꾸지 않는다.

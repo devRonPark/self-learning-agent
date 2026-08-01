@@ -62,3 +62,5 @@ fastapi/build/
 
 # Local task state and backups
 .dryforge/
+# Added by code-review-graph
+.code-review-graph/

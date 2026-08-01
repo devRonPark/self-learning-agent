@@ -22,7 +22,7 @@ FastAPI startup은 개발 경로에서 Alembic migration 및 초기 데이터 �
 
 Google ADK Python은 Agent 실행과 Workflow orchestration 계층의 후보로 우선 검토한다. 채택하더라도 ADK는 Rust Local Model Gateway용 Custom LLM Adapter만 사용하고, ADK Session·State·Event는 실행 Context일 뿐 제품 데이터의 Source of Truth가 아니다. v0.1.0은 단일 Agent 또는 결정론적 Workflow만 허용한다. 다중 Agent, A2A, MCP, Vertex AI Agent Engine, Cloud Session, Cloud Memory는 구성에 포함하지 않는다. ADK 채택은 Custom LLM Adapter, Streaming, Tool Call, PyInstaller 패키징 Spike가 성공한 뒤 확정한다.
 
-이 흐름의 Google ADK, Provider OAuth, Model Gateway, Learning Workflow는 현재 코드에 구현되어 있지 않다. 현재 구현의 HTTP API는 사용자·아이템 템플릿을 중심으로 하므로, 목표 흐름이 구현되기 전까지 현재 화면과 목표 기능을 같은 것으로 간주하지 않는다.
+현재 코드에는 ChatGPT OAuth·Credential lifecycle·Codex Gateway Spike와 Tauri 상태 화면이 구현되어 있다. 앱 복원은 Credential 복원·필요한 Refresh 뒤 `GET https://chatgpt.com/backend-api/models` 인증 Probe를 거쳐야만 connected가 된다. Probe 401과 손상·읽기 불가 Credential은 OS Credential cleanup을 수행하며, cleanup 실패는 다음 `get_auth_status` 호출에서 `credential_delete_failed`로 반환된다. Google ADK, Learning Workflow와 최종 제품 domain은 아직 구현되어 있지 않다. 현재 HTTP API는 여전히 사용자·아이템 템플릿을 중심으로 하므로, 목표 흐름이 구현되기 전까지 현재 화면과 목표 기능을 같은 것으로 간주하지 않는다.
 
 ## 구성 요소와 의존 방향
 

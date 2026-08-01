@@ -30,7 +30,7 @@ FastAPI route는 `fastapi/app/api`, 환경·DB·보안 기반 코드는 `fastapi
 - schema 변경은 빈 개발 DB에서 migration을 적용하고, 기존 DB에서 upgrade를 적용하며, 실패 시 원본 데이터가 보존되는지 확인한다.
 - sidecar lifecycle 변경은 개발 모드와 패키지 모드에서 시작·health check·정상 종료·강제 종료를 각각 확인한다.
 - Provider 연동 변경은 선택한 Provider 외 전송이 없는지, 로그와 응답에 Credential·전체 원문이 없는지, 실패 시 자동 fallback이 없는지 확인한다.
-- 현재 저장소에는 자동화된 test 파일이 없으므로 “빌드됨”을 “테스트 통과”로 기록하지 않는다. 새 테스트를 추가한 경우에만 그 범위를 구체적으로 기록한다.
+- Tauri에는 OAuth Probe·Credential lifecycle·Gateway·상태 전이 회귀 테스트가 있다. Frontend build와 FastAPI 실행 확인은 Rust test 통과와 별도의 증거로 기록하며, Windows MSVC 테스트와 WSL native toolchain 한계를 구분한다.
 
 ## 환경 설정
 
