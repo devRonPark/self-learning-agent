@@ -27,9 +27,14 @@ export function SidecarGate({ children }: { children: ReactNode }) {
 
     void (async () => {
       try {
-        unlisten = await listen<SidecarStatus>("sidecar-state-changed", (event) => {
+        const removeListener = await listen<SidecarStatus>("sidecar-state-changed", (event) => {
           apply(event.payload)
         })
+        if (!active) {
+          removeListener()
+          return
+        }
+        unlisten = removeListener
         apply(await invoke<SidecarStatus>("get_sidecar_status"))
       } catch {
         apply({

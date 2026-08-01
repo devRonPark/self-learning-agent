@@ -16,13 +16,7 @@ make setup
 
 ## 개발 실행
 
-첫 번째 터미널에서 backend를 실행한다.
-
-```bash
-make fastapi
-```
-
-두 번째 터미널에서 Tauri와 Vite를 실행한다.
+Tauri가 FastAPI sidecar와 Vite를 함께 시작한다.
 
 ```bash
 make dev

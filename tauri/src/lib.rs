@@ -378,7 +378,9 @@ fn terminate_sidecar_process(state: &SidecarState) -> bool {
     let pid = *state.pid.lock().unwrap();
     let mut terminated = pid.is_none_or(process_has_exited);
     if !terminated {
-        terminated = pid.is_some_and(force_kill_process_tree);
+        terminated = pid.is_some_and(|pid| {
+            force_kill_process_tree(pid, Duration::from_secs(1))
+        });
     }
     if !terminated {
         if let Some(child) = state.child.lock().unwrap().take() {
@@ -510,17 +512,30 @@ fn wait_for_api_port_to_close(base_url: &str, timeout: Duration) -> bool {
 }
 
 #[cfg(windows)]
-fn force_kill_process_tree(pid: u32) -> bool {
+fn force_kill_process_tree(pid: u32, timeout: Duration) -> bool {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("taskkill")
+    let Ok(mut taskkill) = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .creation_flags(0x0800_0000)
-        .status()
-        .is_ok_and(|status| status.success())
+        .spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match taskkill.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = taskkill.kill();
+                let _ = taskkill.wait();
+                return false;
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
-fn force_kill_process_tree(_pid: u32) -> bool {
+fn force_kill_process_tree(_pid: u32, _timeout: Duration) -> bool {
     false
 }
 
@@ -585,13 +600,27 @@ fn stop_backend(app: &tauri::AppHandle) {
     let mut cleanup_ok = true;
     if !exited_gracefully {
         log::warn!("sidecar_shutdown_timeout: forcing backend process tree cleanup");
-        cleanup_ok = terminate_sidecar_process(&state);
+        cleanup_ok = {
+            let remaining = shutdown_deadline.saturating_duration_since(Instant::now());
+            pid.is_some_and(|pid| force_kill_process_tree(pid, remaining))
+        };
+        if !cleanup_ok {
+            if let Some(child) = state.child.lock().unwrap().take() {
+                cleanup_ok = child.kill().is_ok();
+            }
+        }
     }
     let _ = state.child.lock().unwrap().take();
     let process_exited = pid.is_none_or(process_has_exited);
-    let port_closed = base_url
-        .as_deref()
-        .is_none_or(|url| wait_for_api_port_to_close(url, Duration::from_secs(1)));
+    let port_closed = if process_exited {
+        true
+    } else {
+        base_url.as_deref().is_none_or(|url| {
+            let remaining = shutdown_deadline.saturating_duration_since(Instant::now());
+            !remaining.is_zero()
+                && wait_for_api_port_to_close(url, remaining.min(Duration::from_secs(1)))
+        })
+    };
     *state.pid.lock().unwrap() = None;
 
     if cleanup_ok && process_exited && port_closed {

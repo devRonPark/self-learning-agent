@@ -2,7 +2,7 @@
 
 ## 현재 코드로 확인된 사실
 
-제품은 하나의 Tauri 데스크톱 프로세스와 그 안의 React WebView, 별도 FastAPI Python 프로세스로 나뉜다. React는 HTTP로 `127.0.0.1:1430`의 FastAPI를 호출하고, Tauri Rust 코드는 native window·tray·sidecar lifecycle을 담당한다. FastAPI가 창 제어를 요청할 때는 runtime 디렉터리의 `tauri-fastapi.sock` Unix socket으로 Tauri에 HTTP 형식의 메시지를 보낸다.
+제품은 하나의 Tauri 데스크톱 프로세스와 그 안의 React WebView, 별도 FastAPI Python 프로세스로 나뉜다. React는 Tauri가 전달한 동적 loopback 주소의 FastAPI를 호출하고, Tauri Rust 코드는 native window·tray·sidecar lifecycle을 담당한다. FastAPI가 창 제어를 요청할 때는 runtime 디렉터리의 `tauri-fastapi.sock` Unix socket으로 Tauri에 HTTP 형식의 메시지를 보낸다.
 
 개발에서는 Vite HMR을 사용하고 Tauri가 `uv run python -m app.main`을 sidecar로 직접 실행한다. 배포에서는 Tauri가 PyInstaller로 만든 `fastapi-server`를 sidecar로 실행하고, Tauri 앱 데이터 경로를 `DATA_DIR`로 전달한다. FastAPI는 개발·frozen 양쪽에서 Alembic `upgrade head`와 초기화가 끝난 뒤에만 `127.0.0.1:0`에 bind하며, stdout의 단일 `bound` JSON을 받은 Tauri가 실제 주소의 `/api/v1/health`를 확인한 뒤 준비 완료로 간주한다. 종료 시 인증된 내부 종료 API를 요청하고 최대 5초 대기한 뒤 필요한 경우 Windows 프로세스 트리를 강제 종료한다.
 

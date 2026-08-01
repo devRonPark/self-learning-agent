@@ -4,10 +4,11 @@ import secrets
 import sys
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Header, HTTPException, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.main import api_router
+from app.api.deps import require_internal_auth
 from app.core.config import settings
 from app.core.logging import setup_logging
 from app.prestart import main as prestart
@@ -71,7 +72,7 @@ def root():
     }
 
 
-@app.get(f"{settings.API_V1_STR}/health")
+@app.get(f"{settings.API_V1_STR}/health", dependencies=[Depends(require_internal_auth)])
 def health_check():
     """Health check endpoint for sidecar readiness."""
     return {"status": "healthy"}
