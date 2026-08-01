@@ -62,3 +62,14 @@ make package
 ## 현재 검증 한계
 
 Tauri Rust 회귀 테스트와 Frontend build는 저장소에 존재하지만, WSL에서는 C linker/native dependency가 없어 Rust 전체 suite를 실행하지 못할 수 있다. 이 경우 WSL 실패를 통과로 기록하지 않고 Windows MSVC 환경에서 `cargo test --manifest-path tauri/Cargo.toml`를 다시 실행한다. `make fastapi`와 `make dev`는 각각 별도 터미널에서 실행하며, 실제 Provider OAuth·재시작 복원·Streaming·logout은 자동 build와 별도의 수동 검증이다.
+
+## Local Model Gateway 실행 환경
+
+Tauri는 setup 단계에서 Gateway를 먼저 열고 production sidecar에 `LOCAL_MODEL_GATEWAY_URL`과 `LOCAL_MODEL_GATEWAY_TOKEN`을 전달한다. 두 값은 실행마다 달라지며 파일이나 로그에 저장하지 않는다. Python Test Client는 이 환경변수를 읽어 사용한다.
+
+```text
+LOCAL_MODEL_GATEWAY_URL=http://127.0.0.1:<ephemeral-port>
+LOCAL_MODEL_GATEWAY_TOKEN=<execution-scoped-token>
+```
+
+Gateway 계약은 Rust test와 `fastapi` 디렉터리의 `uv run pytest tests/test_gateway_client.py`로 확인한다. bundled sidecar가 없는 Rust-only 환경에서는 `TAURI_CONFIG='{"bundle":{"externalBin":[]}}'`를 사용해 build script의 resource 검사만 비활성화한다. 이 설정은 package 검증을 대체하지 않는다.

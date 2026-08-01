@@ -19,3 +19,4 @@ production에서는 sidecar에 앱 데이터 경로를 전달하고 health endpo
 ## 테스트
 
 sidecar가 없는 개발 모드와 bundled binary가 있는 production 모드를 분리해 시작·health timeout·정상 종료·강제 종료를 확인한다. window socket의 잘못된 action, socket 부재, timeout, 이미 존재하는 socket 파일, Windows 종료 경로를 검증한다. Provider Credential·Token Refresh·명시적 Provider 선택과 Local Model Gateway를 추가할 때는 비밀값이 Rust 경계를 벗어나지 않는지 확인한다. package capability가 실제 sidecar 이름을 허용하는지도 확인한다.
+Gateway HTTP는 `127.0.0.1`에만 bind하고 실행마다 Token과 port를 생성한다. `/health`와 모델·cancel route는 같은 Token으로 인증하며 Token·Prompt·Response 전문을 로그에 기록하지 않는다. 외부 SSE는 최소 Responses 이벤트로 변환하고 내부 `GatewayEnvelope`를 직접 노출하지 않는다. 종료 테스트는 진행 요청 취소, listener 종료, sidecar 종료와 port 재사용을 함께 확인한다.

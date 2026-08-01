@@ -41,3 +41,8 @@
 - v0.2.0의 Source/Concept/Mastery/Review 계열과 v0.3.0의 import/chunk 계열은 별도 migration으로 계획한다.
 - Provider 상태 전이·Token Refresh·Credential 폐기·감사 기록의 30일 보존을 구현한다. v0.1.0 데이터 내보내기는 제공하지 않는다.
 - 앱 제거 후 사용자 데이터 보존 정책은 별도 설치·제거 결정으로 남아 있다.
+## Rust Local Model Gateway 이번 구현
+
+Gateway HTTP 계약은 구현되었다. Rust는 `127.0.0.1:0`에 실행 단위 port와 Bearer Token을 만들고 production sidecar에 URL·Token을 환경변수로 전달한다. `/health`, `/v1/responses`, `/v1/responses/{request_id}/cancel` 인증·입력 검증·model allowlist·단일 요청 busy 정책·OpenAI Responses 최소 SSE·연결 종료 취소·5초 종료 정리를 포함한다. Python Test Client는 health·SSE·cancel 호출과 계약 테스트를 제공한다.
+
+2026-08-01 자동 증거: Rust 전체 `cargo test` 87 passed, `cargo fmt --check` passed, Python 전체 pytest 7 passed, `ruff check app tests` passed. Rust 통합 테스트에서 인증 없는 health `401`, mock Streaming 이벤트, 종료 후 port 재bind를 확인했다. 실제 Windows Credential Manager를 사용하는 외부 ChatGPT OAuth·Refresh·Provider streaming은 별도 수동 검증으로 남아 있다.

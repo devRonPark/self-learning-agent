@@ -549,12 +549,23 @@ impl AppState {
         model: Option<String>,
         sink: Arc<dyn PromptSink>,
     ) -> Result<String, AppError> {
+        let request_id = next_request_id();
+        self.start_prompt_with_request_id(request_id.clone(), prompt, model, sink)?;
+        Ok(request_id)
+    }
+
+    pub fn start_prompt_with_request_id(
+        &self,
+        request_id: String,
+        prompt: String,
+        model: Option<String>,
+        sink: Arc<dyn PromptSink>,
+    ) -> Result<(), AppError> {
         let mut active = self.inner.active_prompt.lock().unwrap();
         if active.is_some() {
             return Err(AppError::busy());
         }
 
-        let request_id = next_request_id();
         let run = self.inner.prompts.start_with_observer(
             GatewayRequest {
                 request_id: request_id.clone(),
@@ -582,7 +593,7 @@ impl AppState {
             }
             state.finish_generation(&finish_request_id, generation);
         });
-        Ok(request_id)
+        Ok(())
     }
 
     pub fn cancel_prompt(&self, request_id: &str) -> Result<(), AppError> {

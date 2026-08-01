@@ -62,3 +62,13 @@ Tauri readiness는 두 번째 endpoint의 HTTP 200과 body를 사용한다. `win
 ## 향후 제품 계약의 경계
 
 학습 Session·Question·Answer와 최종 Workflow endpoint는 아직 구현되지 않았으므로 현재 계약이 아니다. Provider 연결 metadata와 audit event의 현재 endpoint는 `provider_accounts.py`와 `audit_events.py`가 소유하며, `event_id` 및 `(request_id, sequence)` 재전송은 기존 record를 반환한다. 화면은 local API 소비자이고, 원문 Credential과 SQLite 파일은 소비자 계약에 포함하지 않는다. Provider 호출 실패는 선택된 Provider의 실패로 반환하고 다른 Provider의 성공 응답으로 바꾸지 않는다.
+
+## Rust Local Model Gateway 계약
+
+Gateway는 `127.0.0.1`의 실행 단위 port에서만 제공되며 모든 경로에 `Authorization: Bearer <execution-token>`이 필요하다. Token 누락·불일치는 `401`이다. 성공한 `GET /health`는 `{"status":"ok"}`를 반환하고 Provider 연결을 검사하지 않는다.
+
+`POST /v1/responses`는 `request_id` UUID 문자열, `input` 문자열, 선택 `model`, `stream=true`만 받는다. 알 수 없는 필드, UUID 오류, `stream` 누락·false, allowlist 밖 model은 `422`이며 Provider를 호출하지 않는다. 초기 model allowlist와 기본값은 `gpt-5.4`다. 진행 중인 요청이 있거나 request ID를 재사용하면 `409 busy`다.
+
+Streaming 성공은 `text/event-stream`으로 `response.created`, `response.output_text.delta`, `response.completed`, `error` 이벤트를 사용한다. 각 data에는 필요한 `request_id`만 포함하고 error에는 `code`, 안전한 `message`, `request_id`만 포함한다. 스트림 시작 전 오류는 JSON과 `401`, `409`, `422`, `503` 상태로 반환한다. Credential 없음·재인증·일시 장애는 `provider_disconnected`, `reauth_required`, `temporarily_unavailable` 같은 안전한 코드와 `503`으로 반환하며 자동 fallback은 없다.
+
+`POST /v1/responses/{request_id}/cancel`은 동일 Token과 UUID를 사용한다. 진행 중이면 `202`, 이미 종료된 ID면 `200`, 존재한 적 없는 ID면 `404`다. Streaming 연결 종료도 같은 요청을 자동 취소하며 Gateway는 한 번에 하나의 모델 요청만 실행한다.

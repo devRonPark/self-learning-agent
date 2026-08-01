@@ -33,3 +33,9 @@ Google ADK Python은 Agent 실행과 Workflow orchestration 계층의 후보로 
 - `scripts/generate-client.sh` → FastAPI OpenAPI를 입력으로 TypeScript와 Rust client를 갱신한다.
 
 세 영역 사이에서 HTTP JSON, 환경변수, OpenAPI schema, Unix socket 메시지만 경계를 넘는다. SQLite 파일, OS Credential, 애플리케이션 로그는 React나 외부 Provider에 직접 노출하지 않는다.
+
+## Rust Local Model Gateway 흐름
+
+Tauri setup은 Rust Gateway를 먼저 `127.0.0.1:0`에 열고 실행 단위의 URL과 Bearer Token을 준비한다. production sidecar를 spawn할 때 이 값을 `LOCAL_MODEL_GATEWAY_URL`과 `LOCAL_MODEL_GATEWAY_TOKEN` 환경변수로 전달한다. Python이 `/v1/responses`를 호출하면 Gateway가 인증·UUID·stream·model allowlist를 검증한 뒤 현재 AppState의 선택된 ChatGPT OAuth 경로를 실행한다. Rust가 Provider 전용 Header와 Credential을 추가하고 외부 SSE를 최소 OpenAI Responses SSE로 변환한다.
+
+Gateway는 전체 모델 요청을 한 번에 하나만 실행한다. 두 번째 요청은 `409 busy`로 끝나며 queue가 없다. Streaming 연결 종료 또는 명시적 cancel은 AppState의 cancellation signal을 외부 HTTP stream까지 전달한다. 앱 종료는 새 요청 차단, 진행 요청 취소, stream과 Gateway listener 종료, sidecar 종료 순서로 진행하며 최대 5초의 정리 제한을 둔다.
