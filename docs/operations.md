@@ -16,19 +16,13 @@ make setup
 
 ## 개발 실행
 
-첫 번째 터미널에서 backend를 실행한다.
-
-```bash
-make fastapi
-```
-
-두 번째 터미널에서 Tauri와 Vite를 실행한다.
+Tauri가 FastAPI sidecar와 Vite를 함께 시작한다.
 
 ```bash
 make dev
 ```
 
-개발 FastAPI는 `127.0.0.1:1430`, Vite는 `localhost:1420`을 사용한다. Tauri 개발 모드는 backend sidecar를 spawn하지 않으므로 backend를 먼저 띄워야 한다. Frontend만 확인할 때는 `make dev-frontend`를 사용하지만 backend API가 필요한 화면은 동작하지 않는다.
+개발 모드에서는 Tauri가 `uv run python -m app.main`으로 FastAPI sidecar를 직접 실행하고, Vite는 Frontend HMR만 담당한다. Sidecar는 동적 loopback 포트를 사용하므로 고정 backend 포트를 먼저 열 필요가 없다. Frontend는 Tauri가 bound 메시지와 health check를 완료한 뒤에만 API 요청을 시작한다.
 
 ## DB 초기화와 경로
 

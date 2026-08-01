@@ -14,7 +14,7 @@ React는 학습 데이터와 설정을 FastAPI local HTTP API로 요청한다. T
 
 ## 개발 모드
 
-`make fastapi`가 `uvicorn --reload`로 `127.0.0.1:1430`을 열고, `make dev`가 Vite를 실행한 뒤 Tauri를 시작한다. 개발 Tauri는 FastAPI를 sidecar로 spawn하지 않는다. Tauri는 `/api/v1/health`를 반복 호출해 backend가 준비될 때까지 기다린다.
+`make dev`가 Vite HMR과 Tauri를 실행하고, Tauri가 개발 sidecar를 `uv run python -m app.main`으로 직접 spawn한다. Sidecar는 `127.0.0.1:0`에 bind한 뒤 stdout에 단일 `bound` JSON을 출력하며, Tauri는 실제 주소의 `/api/v1/health`를 확인해 backend가 준비될 때까지 Frontend 요청을 차단한다.
 
 ## 배포 모드
 

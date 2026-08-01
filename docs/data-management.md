@@ -8,7 +8,7 @@
 
 ## SQLite 동작
 
-FastAPI는 SQLModel engine을 사용하고 SQLite foreign key, WAL, busy timeout, synchronous 설정을 적용한다. local 환경에서는 SQL query logging이 켜질 수 있고 현재 Tauri production이 `ENVIRONMENT`를 명시하지 않으면 기본 local 설정이 남을 수 있으므로 packaged 로그를 별도로 검증해야 한다.
+FastAPI는 SQLModel engine을 사용하고 SQLite foreign key, WAL, busy timeout, synchronous 설정을 적용한다. local 환경에서는 SQL query logging이 켜질 수 있으며, Tauri는 packaged sidecar에 `ENVIRONMENT=production`을 전달해 이 설정이 production에서 활성화되지 않도록 한다.
 
 ## Migration
 

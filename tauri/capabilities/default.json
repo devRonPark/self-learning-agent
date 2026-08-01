@@ -15,6 +15,14 @@
           "sidecar": true
         }
       ]
+    },
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        {
+          "name": "uv"
+        }
+      ]
     }
   ]
 }

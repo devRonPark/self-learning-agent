@@ -7,7 +7,7 @@ use client::apis::{self, configuration::Configuration};
 use client::models;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 const INTERNAL_TOKEN_BYTES: usize = 48;
 
@@ -43,7 +43,7 @@ impl std::fmt::Debug for InternalToken {
 
 #[derive(Clone)]
 pub(crate) struct BackendClient {
-    configuration: Configuration,
+    configuration: Arc<RwLock<Configuration>>,
     token: Arc<InternalToken>,
 }
 
@@ -161,17 +161,29 @@ impl BackendClient {
         let mut configuration = Configuration::new();
         configuration.base_path = base_path;
         Self {
-            configuration,
+            configuration: Arc::new(RwLock::new(configuration)),
             token,
         }
+    }
+
+    pub(crate) fn set_base_path(&self, base_path: String) {
+        self.configuration
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .base_path = base_path;
     }
 
     pub(crate) async fn get_provider_account(
         &self,
         provider_type: &str,
     ) -> Result<models::ModelProviderAccountPublic, AppError> {
+        let configuration = self
+            .configuration
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         apis::provider_accounts_api::get_provider_account_api_v1_provider_accounts_provider_type_get(
-            &self.configuration,
+            &configuration,
             provider_type,
             None,
             Some(self.token.as_str()),
@@ -187,8 +199,13 @@ impl BackendClient {
         provider_type: &str,
         update: models::ModelProviderAccountUpdate,
     ) -> Result<models::ModelProviderAccountPublic, AppError> {
+        let configuration = self
+            .configuration
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         apis::provider_accounts_api::put_provider_account_api_v1_provider_accounts_provider_type_put(
-            &self.configuration,
+            &configuration,
             provider_type,
             update,
             None,
@@ -204,8 +221,13 @@ impl BackendClient {
         &self,
         event: models::AuditEventCreate,
     ) -> Result<models::AuditEventPublic, AppError> {
+        let configuration = self
+            .configuration
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         apis::audit_events_api::create_audit_event_api_v1_audit_events_post(
-            &self.configuration,
+            &configuration,
             event,
             None,
             Some(self.token.as_str()),
@@ -382,7 +404,8 @@ mod tests {
         });
 
         let token = Arc::new(InternalToken::generate());
-        let client = BackendClient::with_base_path(token.clone(), format!("http://{address}"));
+        let client = BackendClient::with_base_path(token.clone(), "http://127.0.0.1:1".to_string());
+        client.set_base_path(format!("http://{address}"));
         client.get_provider_account("chatgpt").await.unwrap();
         server.abort();
 
