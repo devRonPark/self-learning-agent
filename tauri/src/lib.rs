@@ -354,9 +354,7 @@ fn watch_running_sidecar(app: AppHandle, receiver: mpsc::Receiver<SidecarProcess
                                 "The local backend violated its startup protocol. Restart the app.",
                             ),
                         );
-                        if let Some(child) = state.child.lock().unwrap().take() {
-                            let _ = child.kill();
-                        }
+                        terminate_sidecar_process(&state);
                     }
                 }
             }
@@ -366,15 +364,30 @@ fn watch_running_sidecar(app: AppHandle, receiver: mpsc::Receiver<SidecarProcess
 
 fn cleanup_failed_start(app: &AppHandle, failure: SidecarFailure) -> SidecarFailure {
     let state = app.state::<SidecarState>();
-    if let Some(child) = state.child.lock().unwrap().take() {
-        let _ = child.kill();
-    }
+    state.stopping.store(true, Ordering::SeqCst);
+    terminate_sidecar_process(&state);
     *state.pid.lock().unwrap() = None;
     publish_sidecar_status(
         app,
         SidecarStatusPayload::failed(failure.code, failure.message),
     );
     failure
+}
+
+fn terminate_sidecar_process(state: &SidecarState) -> bool {
+    let pid = *state.pid.lock().unwrap();
+    let mut terminated = pid.is_none_or(process_has_exited);
+    if !terminated {
+        terminated = pid.is_some_and(force_kill_process_tree);
+    }
+    if !terminated {
+        if let Some(child) = state.child.lock().unwrap().take() {
+            terminated = child.kill().is_ok();
+        }
+    } else {
+        let _ = state.child.lock().unwrap().take();
+    }
+    terminated && pid.is_none_or(process_has_exited)
 }
 
 /// Start and own FastAPI in both development and packaged builds.
@@ -411,6 +424,9 @@ fn start_backend(app: &tauri::AppHandle) -> Result<(), SidecarFailure> {
     let mut env = sidecar_environment(&data_dir, &state.internal_token);
     env.insert("HOST".into(), "127.0.0.1".into());
     env.insert("PORT".into(), "0".into());
+    if !Settings::is_dev_mode() {
+        env.insert("ENVIRONMENT".into(), "production".into());
+    }
     app.state::<GatewayHttpState>().append_environment(&mut env);
 
     let command = if Settings::is_dev_mode() {
@@ -476,25 +492,6 @@ fn startup_backend_error(error: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other("FastAPI sidecar failed readiness")
 }
 
-#[cfg(any(test, not(debug_assertions)))]
-fn run_production_backend_startup<C>(
-    child: &mut Option<C>,
-    wait_for_ready: impl FnOnce() -> Result<(), String>,
-    terminate_child: impl FnOnce(C),
-    cleanup_socket_path: impl FnOnce(),
-) -> Result<(), String> {
-    match wait_for_ready() {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            if let Some(child) = child.take() {
-                terminate_child(child);
-            }
-            cleanup_socket_path();
-            Err(error)
-        }
-    }
-}
-
 fn wait_for_api_port_to_close(base_url: &str, timeout: Duration) -> bool {
     let Some(address) = base_url.strip_prefix("http://") else {
         return false;
@@ -555,8 +552,21 @@ fn stop_backend(app: &tauri::AppHandle) {
         return;
     }
     let base_url = state.status.lock().unwrap().api_base_url.clone();
+    let pid = *state.pid.lock().unwrap();
+    if pid.is_none() {
+        publish_sidecar_status(app, SidecarStatusPayload::stopped());
+        return;
+    }
+    let shutdown_deadline = Instant::now() + Duration::from_secs(5);
     if let Some(base_url) = &base_url {
-        let _ = ureq::post(&format!("{base_url}/internal/shutdown"))
+        let _ = ureq::AgentBuilder::new()
+            .timeout(
+                shutdown_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(1)),
+            )
+            .build()
+            .post(&format!("{base_url}/internal/shutdown"))
             .set("X-Internal-Token", state.internal_token.as_str())
             .call();
     }
@@ -565,23 +575,17 @@ fn stop_backend(app: &tauri::AppHandle) {
     let (terminated, _) = wake
         .wait_timeout_while(
             terminated.lock().unwrap(),
-            Duration::from_secs(5),
+            shutdown_deadline.saturating_duration_since(Instant::now()),
             |value| !*value,
         )
         .unwrap();
     let exited_gracefully = *terminated;
     drop(terminated);
 
-    let pid = *state.pid.lock().unwrap();
     let mut cleanup_ok = true;
     if !exited_gracefully {
         log::warn!("sidecar_shutdown_timeout: forcing backend process tree cleanup");
-        cleanup_ok = pid.is_some_and(force_kill_process_tree);
-        if !cleanup_ok {
-            if let Some(child) = state.child.lock().unwrap().take() {
-                cleanup_ok = child.kill().is_ok();
-            }
-        }
+        cleanup_ok = terminate_sidecar_process(&state);
     }
     let _ = state.child.lock().unwrap().take();
     let process_exited = pid.is_none_or(process_has_exited);

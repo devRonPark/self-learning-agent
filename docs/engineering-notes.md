@@ -4,9 +4,9 @@
 
 증상: 같은 소스라도 개발과 패키지 실행에서 서로 다른 SQLite 파일을 연다. 원인: 개발 명령은 프로젝트 `.data`를 `DATA_DIR`로 넘기고, production Tauri는 OS별 앱 데이터 디렉터리를 sidecar에 넘긴다. 대응: schema나 데이터 초기화 작업은 두 경로를 각각 대상으로 확인하고, 한 경로에서 만든 DB를 다른 경로의 검증 결과로 간주하지 않는다.
 
-## sidecar를 먼저 실행해야 Tauri 개발 시작이 완전하지 않다
+## Tauri가 개발 sidecar를 직접 실행한다
 
-증상: `make dev`에서 Tauri가 backend 준비 실패로 종료될 수 있다. 원인: 개발 모드 Tauri는 sidecar를 직접 spawn하지 않고 이미 `127.0.0.1:1430`에서 실행 중인 FastAPI를 health check한다. 대응: 개발 시 먼저 `make fastapi`를 실행한 뒤 Tauri를 시작하고, standalone frontend가 필요하면 별도의 Vite 명령을 사용한다.
+개발 모드에서는 Tauri가 `uv run python -m app.main`을 직접 spawn하고 Frontend는 Vite HMR만 사용한다. Tauri는 sidecar가 stdout에 출력한 단일 `bound` JSON을 받은 뒤 실제 동적 주소를 health check하며, 별도 터미널에서 `make fastapi`를 먼저 실행하지 않는다.
 
 ## production migration 경로를 그대로 믿으면 안 된다
 
@@ -18,7 +18,7 @@
 
 ## 현재 로그는 SQL parameter를 포함할 수 있다
 
-증상: SQL과 parameter가 로그에 출력될 수 있다. 원인: `fastapi/app/core/db.py`가 `ENVIRONMENT == "local"`일 때 SQLAlchemy cursor event를 연결하고, Tauri production sidecar는 현재 `ENVIRONMENT`를 전달하지 않아 FastAPI 기본값 `local`을 사용할 수 있기 때문이다. 대응: Provider Credential이나 학습 원문을 SQL parameter로 직접 넣지 말고, production sidecar의 환경값과 logging 정책을 바꿀 때 민감정보가 남지 않는지 확인한다. 제품 정책상 Token·API Key·전체 학습 원문·전체 모델 응답은 로그에 남기지 않는다.
+증상: SQL과 parameter가 로그에 출력될 수 있다. 원인: `fastapi/app/core/db.py`가 `ENVIRONMENT == "local"`일 때 SQLAlchemy cursor event를 연결하기 때문이다. Tauri production sidecar에는 `ENVIRONMENT=production`을 전달한다. 대응: Provider Credential이나 학습 원문을 SQL parameter로 직접 넣지 말고, production sidecar의 환경값과 logging 정책을 바꿀 때 민감정보가 남지 않는지 확인한다. 제품 정책상 Token·API Key·전체 학습 원문·전체 모델 응답은 로그에 남기지 않는다.
 
 ## Unix socket은 local IPC이지 인증 수단이 아니다
 

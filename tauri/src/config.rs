@@ -51,10 +51,6 @@ impl Settings {
         format!("http://{}:{}", self.host, self.port)
     }
 
-    pub fn health_endpoint(&self) -> String {
-        format!("{}/api/v1/health", self.backend_url())
-    }
-
     pub fn health_check_timeout(&self) -> Duration {
         Duration::from_secs(self.health_check_timeout_secs)
     }
