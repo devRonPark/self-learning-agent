@@ -105,7 +105,7 @@ struct HttpPromptSink(tokio_mpsc::Sender<GatewayEnvelope>);
 
 impl PromptSink for HttpPromptSink {
     fn send(&self, envelope: GatewayEnvelope) {
-        let _ = self.0.blocking_send(envelope);
+        let _ = self.0.try_send(envelope);
     }
 }
 
@@ -548,12 +548,59 @@ fn app_error_response(error: AppError, request_id: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::{constant_time_equal, safe_message, GatewayHttpState, GatewayToken};
-    use crate::app_state::AppState;
+    use crate::app_state::{AppState, AuthRuntime, PromptBackend, RestoreResult};
+    use crate::auth::oauth::TokenResponse;
+    use crate::gateway::{GatewayCancel, GatewayEnvelope, GatewayRequest, GatewayRun};
     use std::{
         io::Read,
         net::{SocketAddr, TcpListener},
+        sync::mpsc,
+        thread,
         time::Duration,
     };
+
+    struct TestAuth;
+
+    impl AuthRuntime for TestAuth {
+        fn restore(&self) -> Result<RestoreResult, crate::app_state::AppError> {
+            Ok(RestoreResult::Disconnected)
+        }
+
+        fn store_oauth(
+            &self,
+            _tokens: TokenResponse,
+        ) -> Result<crate::app_state::ConnectedAuth, crate::app_state::AppError> {
+            Err(crate::app_state::AppError::from_code("reauth_required"))
+        }
+
+        fn logout(&self) -> Result<(), crate::app_state::AppError> {
+            Ok(())
+        }
+    }
+
+    struct SlowBackend;
+
+    impl PromptBackend for SlowBackend {
+        fn start(&self, request: GatewayRequest) -> GatewayRun {
+            let (sender, receiver) = mpsc::channel();
+            let cancel = GatewayCancel::new();
+            let worker_cancel = cancel.clone();
+            thread::spawn(move || {
+                let _ = sender.send(GatewayEnvelope::Started {
+                    request_id: request.request_id,
+                    generation: 1,
+                });
+                while !worker_cancel.is_cancelled() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+            GatewayRun {
+                generation: 1,
+                cancel,
+                receiver,
+            }
+        }
+    }
 
     #[test]
     fn token_comparison_is_length_safe_and_debug_redacted() {
@@ -612,5 +659,38 @@ mod tests {
             .timeout(Duration::from_millis(100))
             .call()
             .is_err());
+    }
+
+    #[test]
+    fn active_cancel_returns_202_and_closes_the_stream() {
+        let state = GatewayHttpState::default();
+        state
+            .start(AppState::with_dependencies(
+                std::sync::Arc::new(TestAuth),
+                std::sync::Arc::new(SlowBackend),
+            ))
+            .unwrap();
+        let endpoint = state.endpoint().unwrap();
+        let token = state.token().unwrap();
+        let request_id = "00000000-0000-0000-0000-000000000002";
+        let response = ureq::post(&format!("{endpoint}/v1/responses"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .send_string(&format!(
+                r#"{{"request_id":"{request_id}","input":"hello","stream":true}}"#
+            ))
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        let cancelled = ureq::post(&format!("{endpoint}/v1/responses/{request_id}/cancel"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap();
+        assert_eq!(cancelled.status(), 202);
+
+        let mut body = String::new();
+        response.into_reader().read_to_string(&mut body).unwrap();
+        assert!(body.contains("\"code\":\"cancelled\""));
+        state.stop();
     }
 }
