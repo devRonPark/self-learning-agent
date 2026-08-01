@@ -10,7 +10,7 @@
 
 ## production migration 경로를 그대로 믿으면 안 된다
 
-증상: 개발에서는 Alembic head까지 올라가지만 frozen sidecar에서는 `SQLModel.metadata.create_all` 경로가 실행된다. 원인: `fastapi/app/prestart.py`가 PyInstaller frozen 상태를 분기하기 때문이다. 대응: migration을 추가하거나 기존 schema를 바꿀 때 패키지 모드의 upgrade 동작을 별도로 확인한다. 현재 경로가 기존 사용자 DB를 migration으로 업그레이드한다는 보장은 없다.
+현재 상태: `fastapi/app/prestart.py`는 개발·frozen sidecar 모두 Alembic `upgrade head`를 실행한다. startup migration이 실패하면 sidecar process가 종료되고 bind하지 않는다. 대응: 새 migration마다 빈 DB·기존 DB·실패 시 데이터 보존을 검증하고, 패키지에 migration resource가 포함되는지 별도로 확인한다.
 
 ## 생성 client는 backend schema의 파생 결과다
 

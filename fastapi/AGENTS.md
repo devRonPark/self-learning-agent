@@ -18,4 +18,4 @@
 
 ## 테스트
 
-새 기능은 빈 DB migration, 기존 DB upgrade, SQLite lock·WAL, loopback health, 잘못된 입력, Provider 실패·재시도·민감정보 비기록을 검증해야 한다. Agent framework Spike를 추가하면 Custom LLM Adapter, Streaming, Tool Call, PyInstaller 패키징을 함께 확인한다. frozen sidecar와 개발 uvicorn이 서로 다른 schema 준비 경로를 가지므로 둘을 같은 결과로 가정하지 않는다. 현재 자동 test는 없으므로 실행 확인을 test 통과로 표현하지 않는다.
+새 기능은 빈 DB migration, 기존 DB upgrade, SQLite lock·WAL, loopback health, 잘못된 입력, Provider 실패·재시도·민감정보 비기록을 검증해야 한다. Agent framework Spike를 추가하면 Custom LLM Adapter, Streaming, Tool Call, PyInstaller 패키징을 함께 확인한다. frozen sidecar와 개발 uvicorn은 같은 Alembic schema 준비 경로를 사용하지만 packaged resource 포함 여부는 별도로 확인한다. 현재 migration/provider/audit 회귀 test가 있으나 목표 Learning domain 자동 test는 아직 없다.

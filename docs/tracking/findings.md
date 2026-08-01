@@ -16,21 +16,19 @@
 - 주의: WSL 테스트 차단을 통과로 기록하지 않는다.
 - 추가 검증: `scripts/run-tauri-e2e.ps1`가 `tauri-driver`와 mock OAuth 환경에서 연결·Streaming·재시작 복원·logout UI 흐름을 통과했다. 이 결과는 실계정 외부 OAuth 성공을 증명하지 않는다.
 
-## Frozen sidecar의 schema upgrade 보장 부재
+## Frozen sidecar migration resource 포함 검증 필요
 
 - 조건: PyInstaller로 패키지한 sidecar가 기존 DB를 열 때.
-- 증상: `prestart.py`는 frozen 상태에서 Alembic upgrade 대신 `SQLModel.metadata.create_all`을 실행한다.
-- 영향: 기존 사용자의 schema 변경이 migration history에 따라 적용되지 않아 새 기능이 실패하거나 데이터 변환이 누락될 수 있다.
-- 지금 해결하지 않은 이유: 이번 PR #1 보완은 OAuth/Codex 경계이며, production migration 정책과 rollback 전략은 별도 범위다.
-- 가능한 방향: frozen build에도 versioned migration을 포함하고 startup upgrade·backup·실패 복구를 검증한다.
+- 현재 상태: `prestart.py`는 frozen 상태에서도 Alembic `upgrade head`를 실행하며, invalid data path 검증에서 process exit와 bind 전 실패를 확인했다.
+- 남은 영향: PyInstaller 산출물에 `alembic.ini`와 migration script가 실제 포함되는지, packaged 기존 DB upgrade와 backup/rollback을 아직 실행하지 않았다.
+- 가능한 방향: frozen build 산출물에서 startup upgrade·backup·실패 복구를 검증한다.
 
-## 애플리케이션 자동 테스트 부재
+## 목표 Learning domain 자동 테스트 부재
 
 - 조건: backend route, SQLite schema, generated client, Tauri lifecycle을 변경할 때.
-- 증상: 저장소에서 애플리케이션 test를 찾을 수 없고 PyInstaller spec만 존재한다.
-- 영향: 인증 제거, Provider payload 제한, migration, sidecar 종료 같은 고위험 변경이 실행 확인만으로 통과할 수 있다.
-- 지금 해결하지 않은 이유: 이번 PR #1 보완은 Tauri OAuth/Codex 회귀 테스트 범위이며, backend·migration·제품 domain 테스트 전략은 별도 범위다.
-- 가능한 방향: migration·계약·Provider 전송 범위·sidecar lifecycle을 우선하는 자동 test를 추가한다.
+- 현재 상태: migration/provider/audit 회귀 pytest 5개와 Windows Rust 회귀 suite 83개가 존재하고 통과했다.
+- 남은 영향: LearningSession·Question·Answer와 최종 Workflow는 아직 구현·자동 검증 대상이 아니다.
+- 가능한 방향: 목표 domain 구현 시 migration·계약·Provider 전송 범위·sidecar lifecycle test를 확장한다.
 
 ## Provider와 학습 Workflow의 범위가 분리되어 있음
 

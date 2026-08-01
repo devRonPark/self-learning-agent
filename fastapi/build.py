@@ -1,11 +1,8 @@
 #!/usr/bin/env python
 """Build script for PyInstaller."""
 
-import os
-import shutil
 import subprocess
 import sys
-
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -56,7 +53,7 @@ def main():
     # PyInstaller directories
     dist_path = PROJECT_ROOT / "tauri" / "binaries"
 
-    print(f"Building FastAPI server binary...")
+    print("Building FastAPI server binary...")
     print(f"  Target triple: {target_triple}")
     print(f"  Output: {dist_path}")
 
