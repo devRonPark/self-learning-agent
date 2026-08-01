@@ -28,6 +28,7 @@
 
 ## 반드시 지킬 것
 
+- 이 프로젝트의 작업 상태·계획·인계는 `.dryforge/`만 사용한다. `superpowers` plugin은 이 프로젝트 스코프에서 사용하거나 활성화하지 않는다.
 - 앱 자체의 회원가입·로그인·JWT·관리자·다중 사용자 구조를 새 기능으로 되살리지 않는다.
 - Access Token, Refresh Token, API Key를 SQLite·일반 설정 파일·Frontend·로그에 원문으로 남기지 않는다.
 - 사용자가 선택한 Provider가 실패해도 다른 Provider로 자동 전환하지 않는다. 재시도·인증 갱신·사용자 선택만 허용한다.
