@@ -197,6 +197,35 @@ fn command_payloads_serialize_with_literal_contract_values() {
 }
 
 #[test]
+fn execution_state_serializes_to_the_complete_literal_contract() {
+    let states = [
+        (ExecutionState::Idle, "idle"),
+        (ExecutionState::Connecting, "connecting"),
+        (ExecutionState::Restoring, "restoring"),
+        (ExecutionState::Refreshing, "refreshing"),
+        (ExecutionState::Streaming, "streaming"),
+        (ExecutionState::Cancelling, "cancelling"),
+    ];
+
+    let serialized = states
+        .iter()
+        .map(|(state, _)| serde_json::to_string(state).unwrap())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        serialized,
+        vec![
+            "\"idle\"",
+            "\"connecting\"",
+            "\"restoring\"",
+            "\"refreshing\"",
+            "\"streaming\"",
+            "\"cancelling\"",
+        ]
+    );
+}
+
+#[test]
 fn restart_is_connected_only_after_restore_probe_result() {
     let auth = Arc::new(FakeAuth::restoring(RestoreResult::Connected(
         ConnectedAuth {
@@ -217,6 +246,27 @@ fn restart_is_connected_only_after_restore_probe_result() {
     let emitted = events.statuses.lock().unwrap();
     assert_eq!(emitted[0].execution_state, ExecutionState::Restoring);
     assert_eq!(emitted.last().unwrap(), &status);
+}
+
+#[test]
+fn restore_cleanup_failure_is_reported_once_by_auth_status() {
+    let auth = Arc::new(FakeAuth {
+        restore: Mutex::new(VecDeque::from([Err(AppError::credential_delete_failed())])),
+        ..FakeAuth::default()
+    });
+    let state = state(auth, Arc::new(FakePromptBackend::default()));
+
+    state.restore();
+
+    assert_eq!(
+        state.status().persistent_state,
+        PersistentState::ReauthRequired
+    );
+    assert_eq!(
+        state.auth_status(),
+        Err(AppError::credential_delete_failed())
+    );
+    assert_eq!(state.auth_status(), Ok(state.status()));
 }
 
 #[test]
@@ -323,9 +373,65 @@ fn prompt_terminal_is_exactly_once_and_stale_generation_is_ignored() {
 }
 
 #[test]
+fn prompt_completion_and_failure_return_streaming_to_idle() {
+    let prompts = Arc::new(FakePromptBackend::default());
+    let state = state(Arc::new(FakeAuth::default()), prompts.clone());
+    let events = Arc::new(RecordingStatusSink::default());
+    state.bind_status_sink(events.clone());
+
+    let completed_sink = Arc::new(RecordingPromptSink::default());
+    state
+        .start_prompt("complete".to_string(), completed_sink)
+        .unwrap();
+    assert_eq!(state.status().execution_state, ExecutionState::Streaming);
+    let completed = prompts.latest();
+    completed
+        .sender
+        .send(GatewayEnvelope::Completed {
+            request_id: completed.request.request_id,
+            generation: 1,
+        })
+        .unwrap();
+    wait_for_idle(&state);
+
+    let failed_sink = Arc::new(RecordingPromptSink::default());
+    state.start_prompt("fail".to_string(), failed_sink).unwrap();
+    let failed = prompts.latest();
+    failed
+        .sender
+        .send(GatewayEnvelope::Failed {
+            request_id: failed.request.request_id,
+            generation: 2,
+            code: "temporarily_unavailable".to_string(),
+            message: "unavailable".to_string(),
+        })
+        .unwrap();
+    wait_for_idle(&state);
+
+    let execution_states = events
+        .statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|status| status.execution_state.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        execution_states,
+        [
+            ExecutionState::Streaming,
+            ExecutionState::Idle,
+            ExecutionState::Streaming,
+            ExecutionState::Idle,
+        ]
+    );
+}
+
+#[test]
 fn busy_does_not_accept_or_increment_and_cancel_precedes_transport_abort() {
     let prompts = Arc::new(FakePromptBackend::default());
     let state = state(Arc::new(FakeAuth::default()), prompts.clone());
+    let events = Arc::new(RecordingStatusSink::default());
+    state.bind_status_sink(events.clone());
     let sink = Arc::new(RecordingPromptSink::default());
     state
         .start_prompt("first".to_string(), sink.clone())
@@ -349,6 +455,21 @@ fn busy_does_not_accept_or_increment_and_cancel_precedes_transport_abort() {
         1
     );
     assert_eq!(state.status().execution_state, ExecutionState::Idle);
+    let execution_states = events
+        .statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|status| status.execution_state.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        execution_states,
+        [
+            ExecutionState::Streaming,
+            ExecutionState::Cancelling,
+            ExecutionState::Idle,
+        ]
+    );
 }
 
 #[test]
@@ -360,6 +481,8 @@ fn logout_sends_cancel_before_delete_and_reports_delete_failure() {
     ));
     let prompts = Arc::new(FakePromptBackend::default());
     let state = state(auth, prompts.clone());
+    let events = Arc::new(RecordingStatusSink::default());
+    state.bind_status_sink(events.clone());
     let sink = Arc::new(RecordingPromptSink::with_operations(operations.clone()));
     state
         .start_prompt("active".to_string(), sink.clone())
@@ -384,6 +507,31 @@ fn logout_sends_cancel_before_delete_and_reports_delete_failure() {
             .filter(|event| event.is_terminal())
             .count(),
         1
+    );
+    let execution_states = events
+        .statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|status| status.execution_state.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        execution_states,
+        [
+            ExecutionState::Streaming,
+            ExecutionState::Cancelling,
+            ExecutionState::Idle,
+            ExecutionState::Idle,
+        ]
+    );
+    let statuses = events.statuses.lock().unwrap();
+    assert_eq!(
+        statuses.last().unwrap().persistent_state,
+        PersistentState::ReauthRequired
+    );
+    assert_eq!(
+        statuses.last().unwrap().execution_state,
+        ExecutionState::Idle
     );
 }
 
@@ -418,4 +566,31 @@ fn logout_after_provider_terminal_does_not_send_a_second_terminal() {
             .count(),
         1
     );
+}
+
+#[test]
+fn execution_state_is_memory_only_and_new_state_starts_idle() {
+    let prompts = Arc::new(FakePromptBackend::default());
+    let app_state = state(Arc::new(FakeAuth::default()), prompts);
+    app_state
+        .start_prompt(
+            "memory".to_string(),
+            Arc::new(RecordingPromptSink::default()),
+        )
+        .unwrap();
+
+    assert_eq!(
+        app_state.status().execution_state,
+        ExecutionState::Streaming
+    );
+    assert_eq!(
+        app_state.status().persistent_state,
+        PersistentState::Disconnected
+    );
+
+    let fresh_state = state(
+        Arc::new(FakeAuth::default()),
+        Arc::new(FakePromptBackend::default()),
+    );
+    assert_eq!(fresh_state.status().execution_state, ExecutionState::Idle);
 }

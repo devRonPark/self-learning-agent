@@ -4,6 +4,7 @@ use crate::auth::{
     },
     jwt::{Clock, IdTokenValidator},
     oauth::{CODEX_PUBLIC_CLIENT_ID, CODEX_TOKEN_ENDPOINT},
+    probe::{AuthProbe, ProbeFailure},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -19,6 +20,11 @@ pub enum RefreshFailure {
 
 pub trait RefreshHttpClient: Send + Sync {
     fn refresh(&self, refresh_token: &str) -> Result<Value, RefreshFailure>;
+}
+
+pub trait RefreshObserver: Send + Sync {
+    fn started(&self);
+    fn finished(&self);
 }
 
 pub struct UreqRefreshHttpClient;
@@ -96,13 +102,31 @@ impl fmt::Display for LifecycleError {
 
 impl std::error::Error for LifecycleError {}
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct RefreshOutcome {
     pub refreshed: bool,
     pub account_id: String,
     pub expires_at_unix_seconds: i64,
     pub(crate) access_token: String,
     pub(crate) generation: u64,
+}
+
+impl fmt::Debug for RefreshOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefreshOutcome")
+            .field("refreshed", &self.refreshed)
+            .field("account_id", &self.account_id)
+            .field("expires_at_unix_seconds", &self.expires_at_unix_seconds)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub enum RestoreOutcome {
+    Disconnected,
+    Connected(RefreshOutcome),
+    TemporarilyUnavailable(RefreshOutcome),
 }
 
 pub struct TokenLifecycle<B, R, V, C> {
@@ -133,14 +157,67 @@ where
     C: Clock,
 {
     pub fn refresh_if_needed(&self) -> Result<RefreshOutcome, LifecycleError> {
-        self.refresh(false)
+        self.refresh_with_observer(false, None)
     }
 
     pub fn force_refresh(&self) -> Result<RefreshOutcome, LifecycleError> {
-        self.refresh(true)
+        self.refresh_with_observer(true, None)
     }
 
-    fn refresh(&self, forced: bool) -> Result<RefreshOutcome, LifecycleError> {
+    pub fn restore(&self, probe: &dyn AuthProbe) -> Result<RestoreOutcome, LifecycleError> {
+        self.restore_with_observer(probe, None)
+    }
+
+    pub fn restore_with_observer(
+        &self,
+        probe: &dyn AuthProbe,
+        observer: Option<&dyn RefreshObserver>,
+    ) -> Result<RestoreOutcome, LifecycleError> {
+        let current = match self.store.current() {
+            Ok(Some(record)) => record,
+            Ok(None) => return Ok(RestoreOutcome::Disconnected),
+            Err(CredentialStoreError::Corrupt | CredentialStoreError::ReadFailed) => {
+                return self.delete_for_reauth()
+            }
+            Err(error) => return Err(map_store_error(error)),
+        };
+
+        let refreshed = match self.refresh_with_observer(false, observer) {
+            Ok(outcome) => outcome,
+            Err(error) if error.code() == "temporarily_unavailable" => {
+                return Ok(RestoreOutcome::TemporarilyUnavailable(outcome(
+                    current, false,
+                )))
+            }
+            Err(error) => return Err(error),
+        };
+
+        match probe.probe(&refreshed.access_token, &refreshed.account_id) {
+            Ok(()) => Ok(RestoreOutcome::Connected(refreshed)),
+            Err(ProbeFailure::Transient) => Ok(RestoreOutcome::TemporarilyUnavailable(refreshed)),
+            Err(ProbeFailure::Unauthorized) => self.delete_for_reauth(),
+        }
+    }
+
+    pub fn refresh_if_needed_with_observer(
+        &self,
+        observer: &dyn RefreshObserver,
+    ) -> Result<RefreshOutcome, LifecycleError> {
+        self.refresh_with_observer(false, Some(observer))
+    }
+
+    pub fn force_refresh_with_observer(
+        &self,
+        observer: &dyn RefreshObserver,
+    ) -> Result<RefreshOutcome, LifecycleError> {
+        self.refresh_with_observer(true, Some(observer))
+    }
+
+    fn refresh_with_observer(
+        &self,
+        forced: bool,
+        observer: Option<&dyn RefreshObserver>,
+    ) -> Result<RefreshOutcome, LifecycleError> {
         let observed = self.current_or_reauth()?;
         let now = self.clock.now_unix_seconds();
         if !forced && !needs_refresh(&observed, now) {
@@ -160,6 +237,21 @@ where
             return Ok(outcome(current, false));
         }
 
+        if let Some(observer) = observer {
+            observer.started();
+        }
+        let result = self.refresh_credential(&current, now);
+        if let Some(observer) = observer {
+            observer.finished();
+        }
+        result
+    }
+
+    fn refresh_credential(
+        &self,
+        current: &CredentialRecord,
+        now: i64,
+    ) -> Result<RefreshOutcome, LifecycleError> {
         let response = match self.refresh_http.refresh(&current.refresh_token) {
             Ok(response) => response,
             Err(RefreshFailure::Transient) => {
@@ -270,7 +362,7 @@ mod tests {
     use std::{
         collections::{HashMap, VecDeque},
         sync::{
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc, Mutex,
         },
         thread,
@@ -283,16 +375,38 @@ mod tests {
     struct FakeBackend {
         slots: Arc<Mutex<HashMap<CredentialSlot, Vec<u8>>>>,
         fail_delete: Arc<Mutex<bool>>,
+        fail_reads: Arc<Mutex<usize>>,
     }
 
     impl FakeBackend {
         fn fail_deletion(&self) {
             *self.fail_delete.lock().unwrap() = true;
         }
+
+        fn put_raw(&self, slot: CredentialSlot, bytes: Vec<u8>) {
+            self.slots.lock().unwrap().insert(slot, bytes);
+        }
+
+        fn fail_next_read(&self) {
+            *self.fail_reads.lock().unwrap() = 1;
+        }
+
+        fn fail_reads(&self, count: usize) {
+            *self.fail_reads.lock().unwrap() = count;
+        }
     }
 
     impl CredentialBackend for FakeBackend {
         fn read(&self, slot: CredentialSlot) -> Result<Option<Vec<u8>>, CredentialStoreError> {
+            let fail = {
+                let mut fail_reads = self.fail_reads.lock().unwrap();
+                let fail = *fail_reads > 0;
+                *fail_reads = fail_reads.saturating_sub(1);
+                fail
+            };
+            if fail {
+                return Err(CredentialStoreError::ReadFailed);
+            }
             Ok(self.slots.lock().unwrap().get(&slot).cloned())
         }
 
@@ -359,6 +473,31 @@ mod tests {
             } else {
                 Err(JwtError::invalid())
             }
+        }
+    }
+
+    struct FakeProbe {
+        result: Mutex<Result<(), ProbeFailure>>,
+        calls: AtomicUsize,
+        received_refreshed_access_token: AtomicBool,
+    }
+
+    impl FakeProbe {
+        fn new(result: Result<(), ProbeFailure>) -> Self {
+            Self {
+                result: Mutex::new(result),
+                calls: AtomicUsize::new(0),
+                received_refreshed_access_token: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl AuthProbe for FakeProbe {
+        fn probe(&self, access_token: &str, _account_id: &str) -> Result<(), ProbeFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.received_refreshed_access_token
+                .store(access_token == "new_access", Ordering::SeqCst);
+            self.result.lock().unwrap().clone()
         }
     }
 
@@ -459,6 +598,145 @@ mod tests {
             "temporarily_unavailable"
         );
         assert!(CredentialStore::new(backend).current().unwrap().is_some());
+    }
+
+    #[test]
+    fn restore_refreshes_before_probe_and_connects_only_after_probe_success() {
+        let (lifecycle, _) = lifecycle(NOW + 120, Ok(refresh_json(None)));
+        let probe = FakeProbe::new(Ok(()));
+
+        let restored = lifecycle.restore(&probe).unwrap();
+
+        assert!(!format!("{restored:?}").contains("new_access"));
+        assert!(matches!(restored, RestoreOutcome::Connected(_)));
+        assert_eq!(lifecycle.refresh_http.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert!(probe.received_refreshed_access_token.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn restore_probe_transient_failure_preserves_credential() {
+        let (lifecycle, backend) = lifecycle(NOW + 121, Ok(refresh_json(None)));
+        let probe = FakeProbe::new(Err(ProbeFailure::Transient));
+
+        let restored = lifecycle.restore(&probe).unwrap();
+
+        assert!(matches!(
+            restored,
+            RestoreOutcome::TemporarilyUnavailable(_)
+        ));
+        assert!(CredentialStore::new(backend).current().unwrap().is_some());
+    }
+
+    #[test]
+    fn restore_probe_failure_deletes_credentials_or_reports_delete_failure() {
+        for failure in [ProbeFailure::Unauthorized] {
+            let (lifecycle, backend) = lifecycle(NOW + 121, Ok(refresh_json(None)));
+            let probe = FakeProbe::new(Err(failure));
+
+            assert_eq!(
+                lifecycle.restore(&probe).unwrap_err().code(),
+                "reauth_required"
+            );
+            assert!(CredentialStore::new(backend).current().unwrap().is_none());
+        }
+
+        let (lifecycle, backend) = lifecycle(NOW + 121, Ok(refresh_json(None)));
+        backend.fail_deletion();
+        let probe = FakeProbe::new(Err(ProbeFailure::Unauthorized));
+        let error = lifecycle.restore(&probe).unwrap_err();
+
+        assert_eq!(error.code(), "credential_delete_failed");
+    }
+
+    #[test]
+    fn restore_cleans_corrupt_or_unreadable_credentials_before_reauth() {
+        let backend = seeded_backend(NOW + 121);
+        backend.put_raw(CredentialSlot::A, b"corrupt-record".to_vec());
+        let lifecycle = TokenLifecycle::new(
+            CredentialStore::new(backend.clone()),
+            FakeRefreshHttp::new(vec![]),
+            FakeValidator::default(),
+            FixedClock,
+        );
+        let probe = FakeProbe::new(Ok(()));
+
+        assert_eq!(
+            lifecycle.restore(&probe).unwrap_err().code(),
+            "reauth_required"
+        );
+        assert!(CredentialStore::new(backend).current().unwrap().is_none());
+
+        let backend = seeded_backend(NOW + 121);
+        backend.fail_next_read();
+        let lifecycle = TokenLifecycle::new(
+            CredentialStore::new(backend.clone()),
+            FakeRefreshHttp::new(vec![]),
+            FakeValidator::default(),
+            FixedClock,
+        );
+
+        assert_eq!(
+            lifecycle
+                .restore(&FakeProbe::new(Ok(())))
+                .unwrap_err()
+                .code(),
+            "reauth_required"
+        );
+        assert!(CredentialStore::new(backend).current().unwrap().is_none());
+
+        let backend = seeded_backend(NOW + 121);
+        backend.fail_reads(2);
+        let lifecycle = TokenLifecycle::new(
+            CredentialStore::new(backend),
+            FakeRefreshHttp::new(vec![]),
+            FakeValidator::default(),
+            FixedClock,
+        );
+
+        assert_eq!(
+            lifecycle
+                .restore(&FakeProbe::new(Ok(())))
+                .unwrap_err()
+                .code(),
+            "credential_delete_failed"
+        );
+
+        let backend = seeded_backend(NOW + 121);
+        backend.put_raw(CredentialSlot::A, b"corrupt-record".to_vec());
+        backend.fail_deletion();
+        let lifecycle = TokenLifecycle::new(
+            CredentialStore::new(backend),
+            FakeRefreshHttp::new(vec![]),
+            FakeValidator::default(),
+            FixedClock,
+        );
+
+        assert_eq!(
+            lifecycle
+                .restore(&FakeProbe::new(Ok(())))
+                .unwrap_err()
+                .code(),
+            "credential_delete_failed"
+        );
+    }
+
+    #[test]
+    fn restore_without_credentials_stays_disconnected_and_does_not_probe() {
+        let backend = FakeBackend::default();
+        let lifecycle = TokenLifecycle::new(
+            CredentialStore::new(backend),
+            FakeRefreshHttp::new(vec![]),
+            FakeValidator::default(),
+            FixedClock,
+        );
+        let probe = FakeProbe::new(Ok(()));
+
+        assert!(matches!(
+            lifecycle.restore(&probe).unwrap(),
+            RestoreOutcome::Disconnected
+        ));
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

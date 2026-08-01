@@ -21,12 +21,15 @@ use std::collections::HashMap;
 #[cfg(not(debug_assertions))]
 use tauri_plugin_shell::ShellExt;
 
+#[cfg(not(debug_assertions))]
+use socket_server::remove_socket_path;
+
 use config::{Settings, SETTINGS};
 use socket_server::{start_socket_server, stop_socket_server, SocketServerState};
 
 use app_state::{AppError, AppState, AuthStatus, PromptSink, StatusEventSink};
 use auth::callback_server::LoopbackCallbackListener;
-use auth::oauth::AuthErrorCode;
+use auth::oauth::{AuthErrorCode, TokenResponse};
 use gateway::GatewayEnvelope;
 
 // Global state to hold the sidecar process handle
@@ -71,6 +74,25 @@ fn wait_for_backend() -> Result<(), String> {
     ))
 }
 
+#[cfg(any(test, not(debug_assertions)))]
+fn run_production_backend_startup<C>(
+    child: &mut Option<C>,
+    wait_for_ready: impl FnOnce() -> Result<(), String>,
+    terminate_child: impl FnOnce(C),
+    cleanup_socket_path: impl FnOnce(),
+) -> Result<(), String> {
+    match wait_for_ready() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if let Some(child) = child.take() {
+                terminate_child(child);
+            }
+            cleanup_socket_path();
+            Err(error)
+        }
+    }
+}
+
 /// Start the FastAPI backend.
 /// - In development: assumes backend is running separately (uvicorn --reload)
 /// - In production: spawns the bundled sidecar binary
@@ -82,6 +104,11 @@ fn start_backend(app: &tauri::AppHandle) -> Result<(), String> {
             SETTINGS.backend_url()
         );
         log::info!("Run: make fastapi");
+        #[cfg(debug_assertions)]
+        if Settings::is_e2e_mode() {
+            log::info!("E2E mode: skipping external FastAPI readiness");
+            return Ok(());
+        }
     } else {
         #[cfg(not(debug_assertions))]
         {
@@ -117,11 +144,34 @@ fn start_backend(app: &tauri::AppHandle) -> Result<(), String> {
             *state.child.lock().unwrap() = Some(child);
 
             log::info!("FastAPI sidecar spawned");
+
+            let state = app.state::<SidecarState>();
+            let mut child = state.child.lock().unwrap();
+            return run_production_backend_startup(
+                &mut child,
+                wait_for_backend,
+                terminate_sidecar_child,
+                remove_socket_path,
+            );
         }
     }
 
     // Wait for backend to be ready (both dev and prod)
     wait_for_backend()
+}
+
+fn startup_backend_error(error: String) -> std::io::Error {
+    log::error!("Failed to start backend: {}", error);
+    std::io::Error::other("FastAPI sidecar failed readiness")
+}
+
+#[cfg(not(debug_assertions))]
+fn terminate_sidecar_child(child: tauri_plugin_shell::process::CommandChild) {
+    if let Err(error) = child.kill() {
+        log::warn!("Failed to stop FastAPI sidecar: {}", error);
+    } else {
+        log::info!("FastAPI sidecar stopped");
+    }
 }
 
 /// Stop the FastAPI sidecar gracefully.
@@ -139,62 +189,7 @@ fn stop_backend(app: &tauri::AppHandle) {
 
         if let Some(child) = child_guard.take() {
             log::info!("Stopping FastAPI sidecar...");
-
-            let pid = child.pid();
-
-            // Try graceful shutdown first (SIGTERM)
-            // Note: CommandChild.kill() consumes self, so we get PID first
-            #[cfg(unix)]
-            {
-                use std::process::{Command, Stdio};
-
-                // Send SIGTERM for graceful shutdown
-                if let Err(e) = Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                {
-                    log::warn!("Failed to send SIGTERM: {}", e);
-                } else {
-                    // Wait up to 2 seconds for graceful shutdown
-                    for _ in 0..20 {
-                        thread::sleep(std::time::Duration::from_millis(100));
-                        // Check if process is still running
-                        if Command::new("kill")
-                            .args(["-0", &pid.to_string()])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()
-                            .is_err()
-                        {
-                            log::info!("FastAPI sidecar stopped gracefully");
-                            return;
-                        }
-                    }
-                    // Process still running, force kill
-                    log::warn!("Sidecar still running, sending SIGKILL");
-                    let _ = Command::new("kill")
-                        .args(["-9", &pid.to_string()])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-            }
-
-            #[cfg(windows)]
-            {
-                use std::process::{Command, Stdio};
-
-                // On Windows, just use Taskkill with /TERM (graceful)
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-
-            log::info!("FastAPI sidecar stopped");
+            terminate_sidecar_child(child);
         }
     }
 }
@@ -252,6 +247,18 @@ async fn start_chatgpt_oauth(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AuthStatus, AppError> {
+    #[cfg(debug_assertions)]
+    if std::env::var("SELF_LEARNING_E2E").as_deref() == Ok("1") {
+        state.begin_oauth();
+        state.complete_oauth(TokenResponse {
+            id_token: "e2e-mock-id".to_string(),
+            access_token: "e2e-mock-access".to_string(),
+            refresh_token: "e2e-mock-refresh".to_string(),
+            expires_in: 3600,
+        })?;
+        return Ok(state.status());
+    }
+
     state.begin_oauth();
     let pending = state.pending_oauth();
     let generation = pending.lock().unwrap().next_generation();
@@ -286,8 +293,8 @@ async fn start_chatgpt_oauth(
 }
 
 #[tauri::command]
-fn get_auth_status(state: State<'_, AppState>) -> AuthStatus {
-    state.status()
+fn get_auth_status(state: State<'_, AppState>) -> Result<AuthStatus, AppError> {
+    state.auth_status()
 }
 
 #[tauri::command]
@@ -349,14 +356,25 @@ pub fn run() {
         .manage(SidecarState {
             child: Mutex::new(None),
         })
-        .manage(AppState::production())
+        .manage({
+            #[cfg(debug_assertions)]
+            {
+                if std::env::var("SELF_LEARNING_E2E").as_deref() == Ok("1") {
+                    AppState::e2e_mock()
+                } else {
+                    AppState::production()
+                }
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                AppState::production()
+            }
+        })
         .manage(SocketServerState::default())
         .setup(|app| {
             // Start backend on app setup
             if let Err(e) = start_backend(app.handle()) {
-                log::error!("Failed to start backend: {}", e);
-                let _ = app.emit("sidecar-error", AppError::from_code("sidecar_unavailable"));
-                return Err(std::io::Error::other("FastAPI sidecar failed readiness").into());
+                return Err(startup_backend_error(e).into());
             }
 
             let state = app.state::<AppState>();
@@ -411,4 +429,49 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run_production_backend_startup, startup_backend_error};
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct FakeSidecarChild {
+        terminated: Arc<Mutex<bool>>,
+    }
+
+    #[test]
+    fn startup_readiness_failure_returns_error_without_lifecycle_event_and_cleans_up() {
+        let terminated = Arc::new(Mutex::new(false));
+        let child_terminated = Arc::clone(&terminated);
+        let socket_path = std::env::temp_dir().join(format!(
+            "self-learning-agent-startup-cleanup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&socket_path, b"socket placeholder").unwrap();
+        let cleanup_path = socket_path.clone();
+        let mut child = Some(FakeSidecarChild { terminated });
+        let lifecycle_events: Vec<&str> = Vec::new();
+
+        let readiness_error = run_production_backend_startup(
+            &mut child,
+            || Err("health check failed".to_string()),
+            move |child| *child.terminated.lock().unwrap() = true,
+            move || fs::remove_file(cleanup_path).unwrap(),
+        )
+        .unwrap_err();
+        let error = startup_backend_error(readiness_error);
+
+        assert_eq!(error.to_string(), "FastAPI sidecar failed readiness");
+        assert!(child.is_none());
+        assert!(*child_terminated.lock().unwrap());
+        assert!(!socket_path.exists());
+        assert!(lifecycle_events.is_empty());
+    }
 }

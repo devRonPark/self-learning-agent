@@ -61,4 +61,4 @@ make package
 
 ## 현재 검증 한계
 
-저장소에는 자동화된 애플리케이션 test가 없다. 따라서 setup 성공, `/api/v1/health` 응답, client 생성 결과, `cargo check`, package 산출물 존재는 각각 별도 확인 사항이며 어느 하나가 전체 기능 검증을 대신하지 않는다. macOS·Windows 패키징과 Provider·학습 Workflow는 현재 구현되지 않았다.
+Tauri Rust 회귀 테스트와 Frontend build는 저장소에 존재하지만, WSL에서는 C linker/native dependency가 없어 Rust 전체 suite를 실행하지 못할 수 있다. 이 경우 WSL 실패를 통과로 기록하지 않고 Windows MSVC 환경에서 `cargo test --manifest-path tauri/Cargo.toml`를 다시 실행한다. `make fastapi`와 `make dev`는 각각 별도 터미널에서 실행하며, 실제 Provider OAuth·재시작 복원·Streaming·logout은 자동 build와 별도의 수동 검증이다.

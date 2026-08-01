@@ -1,17 +1,35 @@
 use super::*;
+use crate::auth::token_lifecycle::RefreshObserver;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
+    mpsc::Receiver,
     Arc, Condvar, Mutex,
 };
 use std::time::Duration;
+
+#[derive(Default)]
+struct RecordingRefreshObserver {
+    phases: Mutex<Vec<&'static str>>,
+}
+
+impl RefreshObserver for RecordingRefreshObserver {
+    fn started(&self) {
+        self.phases.lock().unwrap().push("started");
+    }
+
+    fn finished(&self) {
+        self.phases.lock().unwrap().push("finished");
+    }
+}
 
 #[derive(Clone)]
 struct MockAuth {
     calls: Arc<Mutex<Vec<&'static str>>>,
     refresh_if_needed: Arc<Mutex<VecDeque<Result<GatewayCredential, GatewayAuthError>>>>,
     force_refresh: Arc<Mutex<VecDeque<Result<GatewayCredential, GatewayAuthError>>>>,
+    invalidate_result: Arc<Mutex<Result<(), GatewayAuthError>>>,
     invalidations: Arc<AtomicUsize>,
 }
 
@@ -26,6 +44,7 @@ impl MockAuth {
                 refresh_if_needed.into_iter().map(Ok).collect(),
             )),
             force_refresh: Arc::new(Mutex::new(force_refresh.into_iter().map(Ok).collect())),
+            invalidate_result: Arc::new(Mutex::new(Ok(()))),
             invalidations: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -35,8 +54,18 @@ impl MockAuth {
             calls: Arc::new(Mutex::new(Vec::new())),
             refresh_if_needed: Arc::new(Mutex::new(VecDeque::from([Err(error)]))),
             force_refresh: Arc::new(Mutex::new(VecDeque::new())),
+            invalidate_result: Arc::new(Mutex::new(Ok(()))),
             invalidations: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn with_invalidate_error(error: GatewayAuthError) -> Self {
+        let auth = Self::new(
+            vec![cred("expired", 1), cred("next", 3)],
+            vec![cred("still-bad", 2)],
+        );
+        *auth.invalidate_result.lock().unwrap() = Err(error);
+        auth
     }
 
     fn calls(&self) -> Vec<&'static str> {
@@ -66,7 +95,7 @@ impl GatewayAuth for MockAuth {
     fn invalidate(&self) -> Result<(), GatewayAuthError> {
         self.calls.lock().unwrap().push("invalidate");
         self.invalidations.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        self.invalidate_result.lock().unwrap().clone()
     }
 }
 
@@ -217,10 +246,13 @@ fn request() -> GatewayRequest {
 }
 
 fn collect(run: GatewayRun) -> Vec<GatewayEnvelope> {
+    collect_receiver(&run.receiver)
+}
+
+fn collect_receiver(receiver: &Receiver<GatewayEnvelope>) -> Vec<GatewayEnvelope> {
     let mut got = Vec::new();
     loop {
-        let envelope = run
-            .receiver
+        let envelope = receiver
             .recv_timeout(Duration::from_secs(2))
             .expect("gateway envelope");
         let terminal = envelope.is_terminal();
@@ -300,6 +332,18 @@ fn sends_exact_codex_headers_and_minimal_body_without_credentials() {
     );
     assert!(!sent[0].body.to_string().contains("access-secret"));
     assert_eq!(auth.calls(), vec!["refresh_if_needed"]);
+}
+
+#[test]
+fn reports_refresh_boundaries_to_the_app_state_observer() {
+    let auth = MockAuth::new(vec![cred("access-secret", 7)], vec![]);
+    let http = MockHttp::new(vec![Ok(response(200, &[]))]);
+    let gateway = CodexGateway::new(auth, http);
+    let observer = Arc::new(RecordingRefreshObserver::default());
+
+    let _ = collect(gateway.start_with_observer(request(), observer.clone()));
+
+    assert_eq!(*observer.phases.lock().unwrap(), ["started", "finished"]);
 }
 
 #[test]
@@ -471,6 +515,60 @@ fn second_401_invalidates_credentials_and_requires_reauth_without_more_retries()
 }
 
 #[test]
+fn second_401_propagates_invalidate_failure_and_releases_generation_once() {
+    let auth = MockAuth::with_invalidate_error(GatewayAuthError::new("credential_delete_failed"));
+    let http = MockHttp::new(vec![
+        Ok(response(401, &[])),
+        Ok(response(401, &[])),
+        Ok(response(
+            200,
+            &["event: response.completed", "data: {}", ""],
+        )),
+    ]);
+    let gateway = CodexGateway::new(auth.clone(), http.clone());
+
+    let run = gateway.start(request());
+    let got = collect_receiver(&run.receiver);
+
+    assert_eq!(
+        got,
+        vec![GatewayEnvelope::Failed {
+            request_id: "req_abc".to_string(),
+            generation: 1,
+            code: "credential_delete_failed".to_string(),
+            message: "ChatGPT credentials could not be fully removed.".to_string(),
+        }]
+    );
+    assert_eq!(http.requests().len(), 2);
+    assert_eq!(auth.invalidations.load(Ordering::SeqCst), 1);
+    assert!(!serde_json::to_string(&got).unwrap().contains("expired"));
+    assert!(!serde_json::to_string(&got).unwrap().contains("still-bad"));
+    assert!(run
+        .receiver
+        .recv_timeout(Duration::from_millis(100))
+        .is_err());
+
+    let next = collect(gateway.start(GatewayRequest {
+        request_id: "req_next".to_string(),
+        ..request()
+    }));
+    assert_eq!(
+        next,
+        vec![
+            GatewayEnvelope::Started {
+                request_id: "req_next".to_string(),
+                generation: 2,
+            },
+            GatewayEnvelope::Completed {
+                request_id: "req_next".to_string(),
+                generation: 2,
+            },
+        ]
+    );
+    assert_eq!(http.requests().len(), 3);
+}
+
+#[test]
 fn maps_status_and_timeout_failures_without_provider_fallback_or_retry() {
     for (case, http_result, want_code) in [
         ("429", Ok(response(429, &[])), "temporarily_unavailable"),
@@ -487,6 +585,14 @@ fn maps_status_and_timeout_failures_without_provider_fallback_or_retry() {
         let gateway = CodexGateway::new(auth, http.clone());
 
         let got = collect(gateway.start(request()));
+        let want_message = match case {
+            "429" => "ChatGPT rate limit reached (HTTP 429). Please retry later.",
+            "500" => "ChatGPT server error. Please retry later.",
+            "timeout" => {
+                "Could not reach ChatGPT before streaming started. Check the network connection and retry."
+            }
+            _ => "ChatGPT rejected the request. Check the selected model and account access.",
+        };
 
         assert_eq!(
             got,
@@ -494,7 +600,7 @@ fn maps_status_and_timeout_failures_without_provider_fallback_or_retry() {
                 request_id: "req_abc".to_string(),
                 generation: 1,
                 code: want_code.to_string(),
-                message: error_message(want_code).to_string(),
+                message: want_message.to_string(),
             }],
             "{case}"
         );

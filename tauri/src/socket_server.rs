@@ -160,11 +160,19 @@ pub fn stop_socket_server(app_handle: &AppHandle) {
     {
         let _ = shutdown.send(());
     }
-    let _ = fs::remove_file(get_socket_path());
+    remove_socket_path();
 }
 
 #[cfg(not(unix))]
 pub fn stop_socket_server(_app_handle: &AppHandle) {}
+
+#[cfg(unix)]
+pub fn remove_socket_path() {
+    let _ = fs::remove_file(get_socket_path());
+}
+
+#[cfg(all(not(unix), not(debug_assertions)))]
+pub fn remove_socket_path() {}
 
 #[cfg(unix)]
 async fn run_socket_server(

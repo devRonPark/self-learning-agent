@@ -4,7 +4,8 @@ use crate::auth::{
     },
     jwt::{Clock, IdTokenValidator, JwtValidator, SystemClock, UreqJsonHttpClient},
     oauth::{AuthError, PendingOAuth, TokenExchanger, TokenResponse, UreqTokenExchanger},
-    token_lifecycle::{TokenLifecycle, UreqRefreshHttpClient},
+    probe::{ModelsProbe, UreqProbeHttpClient},
+    token_lifecycle::{RefreshObserver, RestoreOutcome, TokenLifecycle, UreqRefreshHttpClient},
 };
 use crate::gateway::{
     CodexGateway, GatewayAuth, GatewayAuthError, GatewayCancel, GatewayCredential, GatewayEnvelope,
@@ -36,7 +37,8 @@ pub enum ExecutionState {
     Restoring,
     Connecting,
     Refreshing,
-    Prompting,
+    Streaming,
+    Cancelling,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -125,12 +127,25 @@ pub enum RestoreResult {
 
 pub trait AuthRuntime: Send + Sync {
     fn restore(&self) -> Result<RestoreResult, AppError>;
+    fn restore_with_observer(
+        &self,
+        _observer: &dyn RefreshObserver,
+    ) -> Result<RestoreResult, AppError> {
+        self.restore()
+    }
     fn store_oauth(&self, tokens: TokenResponse) -> Result<ConnectedAuth, AppError>;
     fn logout(&self) -> Result<(), AppError>;
 }
 
 pub trait PromptBackend: Send + Sync {
     fn start(&self, request: GatewayRequest) -> GatewayRun;
+    fn start_with_observer(
+        &self,
+        request: GatewayRequest,
+        _observer: Arc<dyn RefreshObserver>,
+    ) -> GatewayRun {
+        self.start(request)
+    }
 }
 
 impl<A, H> PromptBackend for CodexGateway<A, H>
@@ -140,6 +155,14 @@ where
 {
     fn start(&self, request: GatewayRequest) -> GatewayRun {
         CodexGateway::start(self, request)
+    }
+
+    fn start_with_observer(
+        &self,
+        request: GatewayRequest,
+        observer: Arc<dyn RefreshObserver>,
+    ) -> GatewayRun {
+        CodexGateway::start_with_observer(self, request, observer)
     }
 }
 
@@ -163,6 +186,7 @@ struct AppStateInner {
     auth: Arc<dyn AuthRuntime>,
     prompts: Arc<dyn PromptBackend>,
     status: Mutex<AuthStatus>,
+    pending_error: Mutex<Option<AppError>>,
     status_sink: Mutex<Option<Arc<dyn StatusEventSink>>>,
     active_prompt: Mutex<Option<ActivePrompt>>,
     pending_oauth: Arc<Mutex<PendingOAuth>>,
@@ -173,11 +197,44 @@ pub struct AppState {
     inner: Arc<AppStateInner>,
 }
 
+struct AppRefreshObserver {
+    state: AppState,
+    after: ExecutionState,
+}
+
+struct NoopRefreshObserver;
+
+impl RefreshObserver for NoopRefreshObserver {
+    fn started(&self) {}
+
+    fn finished(&self) {}
+}
+
+impl RefreshObserver for AppRefreshObserver {
+    fn started(&self) {
+        self.state
+            .update_status(|status| status.execution_state = ExecutionState::Refreshing);
+    }
+
+    fn finished(&self) {
+        self.state
+            .update_status(|status| status.execution_state = self.after.clone());
+    }
+}
+
 impl AppState {
     pub fn production() -> Self {
         let auth = Arc::new(ProductionAuth::new());
         let prompts = Arc::new(CodexGateway::new(Arc::clone(&auth), UreqHttpTransport));
         Self::with_dependencies(auth, prompts)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn e2e_mock() -> Self {
+        Self::with_dependencies(
+            Arc::new(E2eMockAuth::from_environment()),
+            Arc::new(E2eMockPromptBackend),
+        )
     }
 
     pub fn with_dependencies(auth: Arc<dyn AuthRuntime>, prompts: Arc<dyn PromptBackend>) -> Self {
@@ -186,6 +243,7 @@ impl AppState {
                 auth,
                 prompts,
                 status: Mutex::new(AuthStatus::default()),
+                pending_error: Mutex::new(None),
                 status_sink: Mutex::new(None),
                 active_prompt: Mutex::new(None),
                 pending_oauth: Arc::new(Mutex::new(PendingOAuth::default())),
@@ -201,9 +259,21 @@ impl AppState {
         self.inner.status.lock().unwrap().clone()
     }
 
+    pub fn auth_status(&self) -> Result<AuthStatus, AppError> {
+        if let Some(error) = self.inner.pending_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        Ok(self.status())
+    }
+
     pub fn restore(&self) {
+        *self.inner.pending_error.lock().unwrap() = None;
         self.update_status(|status| status.execution_state = ExecutionState::Restoring);
-        match self.inner.auth.restore() {
+        match self
+            .inner
+            .auth
+            .restore_with_observer(self.refresh_observer(ExecutionState::Restoring).as_ref())
+        {
             Ok(RestoreResult::Disconnected) => self.set_disconnected(),
             Ok(RestoreResult::Connected(connected)) => {
                 self.set_connected(connected, PersistentState::Connected)
@@ -217,6 +287,10 @@ impl AppState {
                     status.persistent_state = PersistentState::TemporarilyUnavailable;
                     status.execution_state = ExecutionState::Idle;
                 });
+            }
+            Err(error) if error.code == "credential_delete_failed" => {
+                *self.inner.pending_error.lock().unwrap() = Some(error);
+                self.set_reauth_required();
             }
             Err(_) => self.set_reauth_required(),
         }
@@ -274,11 +348,14 @@ impl AppState {
         }
 
         let request_id = next_request_id();
-        let run = self.inner.prompts.start(GatewayRequest {
-            request_id: request_id.clone(),
-            prompt,
-            model,
-        });
+        let run = self.inner.prompts.start_with_observer(
+            GatewayRequest {
+                request_id: request_id.clone(),
+                prompt,
+                model,
+            },
+            self.refresh_observer(ExecutionState::Streaming),
+        );
         let generation = run.generation;
         *active = Some(ActivePrompt {
             request_id: request_id.clone(),
@@ -288,7 +365,7 @@ impl AppState {
             terminal_sent: false,
         });
         drop(active);
-        self.update_status(|status| status.execution_state = ExecutionState::Prompting);
+        self.update_status(|status| status.execution_state = ExecutionState::Streaming);
 
         let state = self.clone();
         let finish_request_id = request_id.clone();
@@ -316,8 +393,9 @@ impl AppState {
                 generation: active.generation,
             });
         }
-        self.update_status(|status| status.execution_state = ExecutionState::Idle);
+        self.update_status(|status| status.execution_state = ExecutionState::Cancelling);
         active.cancel.cancel();
+        self.update_status(|status| status.execution_state = ExecutionState::Idle);
         Ok(())
     }
 
@@ -430,14 +508,23 @@ impl AppState {
         match code {
             "reauth_required" | "credential_delete_failed" => self.update_status(|status| {
                 status.persistent_state = PersistentState::ReauthRequired;
+                status.execution_state = ExecutionState::Idle;
                 status.account_id = None;
                 status.expires_at_unix_seconds = None;
             }),
             "temporarily_unavailable" => self.update_status(|status| {
-                status.persistent_state = PersistentState::TemporarilyUnavailable
+                status.persistent_state = PersistentState::TemporarilyUnavailable;
+                status.execution_state = ExecutionState::Idle;
             }),
             _ => {}
         }
+    }
+
+    fn refresh_observer(&self, after: ExecutionState) -> Arc<dyn RefreshObserver> {
+        Arc::new(AppRefreshObserver {
+            state: self.clone(),
+            after,
+        })
     }
 
     fn set_connected(&self, connected: ConnectedAuth, persistent_state: PersistentState) {
@@ -546,10 +633,118 @@ type ProductionLifecycle = TokenLifecycle<
     JwtValidator<UreqJsonHttpClient, SystemClock>,
     SystemClock,
 >;
+type ProductionProbe = ModelsProbe<UreqProbeHttpClient>;
+
+#[cfg(debug_assertions)]
+struct E2eMockAuth {
+    state_path: Option<std::path::PathBuf>,
+}
+
+#[cfg(debug_assertions)]
+impl E2eMockAuth {
+    fn from_environment() -> Self {
+        Self {
+            state_path: std::env::var_os("SELF_LEARNING_E2E_STATE").map(std::path::PathBuf::from),
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.state_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|value| value.trim() == "connected")
+    }
+
+    fn set_connected(&self) -> Result<(), AppError> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|_| AppError::from_code("token_exchange_failed"))?;
+        }
+        std::fs::write(path, b"connected").map_err(|_| AppError::from_code("token_exchange_failed"))
+    }
+
+    fn clear_connected(&self) -> Result<(), AppError> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(AppError::credential_delete_failed()),
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl AuthRuntime for E2eMockAuth {
+    fn restore(&self) -> Result<RestoreResult, AppError> {
+        if self.is_connected() {
+            Ok(RestoreResult::Connected(ConnectedAuth {
+                account_id: "e2e-account".to_string(),
+                expires_at_unix_seconds: 4_102_444_800,
+            }))
+        } else {
+            Ok(RestoreResult::Disconnected)
+        }
+    }
+
+    fn store_oauth(&self, _tokens: TokenResponse) -> Result<ConnectedAuth, AppError> {
+        self.set_connected()?;
+        Ok(ConnectedAuth {
+            account_id: "e2e-account".to_string(),
+            expires_at_unix_seconds: 4_102_444_800,
+        })
+    }
+
+    fn logout(&self) -> Result<(), AppError> {
+        self.clear_connected()
+    }
+}
+
+#[cfg(debug_assertions)]
+struct E2eMockPromptBackend;
+
+#[cfg(debug_assertions)]
+impl PromptBackend for E2eMockPromptBackend {
+    fn start(&self, request: GatewayRequest) -> GatewayRun {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let cancel = GatewayCancel::new();
+        let cancel_for_worker = cancel.clone();
+        let request_id = request.request_id;
+        std::thread::spawn(move || {
+            let generation = 1;
+            let _ = sender.send(GatewayEnvelope::Started {
+                request_id: request_id.clone(),
+                generation,
+            });
+            if cancel_for_worker.is_cancelled() {
+                return;
+            }
+            let _ = sender.send(GatewayEnvelope::Delta {
+                request_id: request_id.clone(),
+                generation,
+                text: "mock streaming response".to_string(),
+            });
+            let _ = sender.send(GatewayEnvelope::Completed {
+                request_id,
+                generation,
+            });
+        });
+        GatewayRun {
+            generation: 1,
+            cancel,
+            receiver,
+        }
+    }
+}
 
 struct ProductionAuth {
     store: CredentialStore<WindowsCredentialManager>,
     lifecycle: ProductionLifecycle,
+    probe: ProductionProbe,
     oauth_validator: JwtValidator<UreqJsonHttpClient, SystemClock>,
 }
 
@@ -563,15 +758,26 @@ impl ProductionAuth {
                 JwtValidator::new(UreqJsonHttpClient, SystemClock),
                 SystemClock,
             ),
+            probe: ModelsProbe::new(UreqProbeHttpClient),
             oauth_validator: JwtValidator::new(UreqJsonHttpClient, SystemClock),
         }
     }
 
-    fn gateway_credential(&self, forced: bool) -> Result<GatewayCredential, GatewayAuthError> {
+    fn gateway_credential(
+        &self,
+        forced: bool,
+        observer: Option<&dyn RefreshObserver>,
+    ) -> Result<GatewayCredential, GatewayAuthError> {
         let outcome = if forced {
-            self.lifecycle.force_refresh()
+            match observer {
+                Some(observer) => self.lifecycle.force_refresh_with_observer(observer),
+                None => self.lifecycle.force_refresh(),
+            }
         } else {
-            self.lifecycle.refresh_if_needed()
+            match observer {
+                Some(observer) => self.lifecycle.refresh_if_needed_with_observer(observer),
+                None => self.lifecycle.refresh_if_needed(),
+            }
         }
         .map_err(|error| GatewayAuthError::new(error.code()))?;
         Ok(GatewayCredential {
@@ -584,19 +790,26 @@ impl ProductionAuth {
 
 impl AuthRuntime for ProductionAuth {
     fn restore(&self) -> Result<RestoreResult, AppError> {
-        let current = self.store.current().map_err(map_store_error)?;
-        let Some(current) = current else {
-            return Ok(RestoreResult::Disconnected);
-        };
-        match self.lifecycle.refresh_if_needed() {
-            Ok(outcome) => Ok(RestoreResult::Connected(ConnectedAuth {
+        self.restore_with_observer(&NoopRefreshObserver)
+    }
+
+    fn restore_with_observer(
+        &self,
+        observer: &dyn RefreshObserver,
+    ) -> Result<RestoreResult, AppError> {
+        match self
+            .lifecycle
+            .restore_with_observer(&self.probe, Some(observer))
+        {
+            Ok(RestoreOutcome::Disconnected) => Ok(RestoreResult::Disconnected),
+            Ok(RestoreOutcome::Connected(outcome)) => Ok(RestoreResult::Connected(ConnectedAuth {
                 account_id: outcome.account_id,
                 expires_at_unix_seconds: outcome.expires_at_unix_seconds,
             })),
-            Err(error) if error.code() == "temporarily_unavailable" => {
+            Ok(RestoreOutcome::TemporarilyUnavailable(outcome)) => {
                 Ok(RestoreResult::TemporarilyUnavailable(ConnectedAuth {
-                    account_id: current.account_id,
-                    expires_at_unix_seconds: current.expires_at_unix_seconds,
+                    account_id: outcome.account_id,
+                    expires_at_unix_seconds: outcome.expires_at_unix_seconds,
                 }))
             }
             Err(error) if error.code() == "reauth_required" => Ok(RestoreResult::ReauthRequired),
@@ -646,11 +859,25 @@ impl AuthRuntime for ProductionAuth {
 
 impl GatewayAuth for Arc<ProductionAuth> {
     fn refresh_if_needed(&self) -> Result<GatewayCredential, GatewayAuthError> {
-        self.gateway_credential(false)
+        self.gateway_credential(false, None)
     }
 
     fn force_refresh(&self) -> Result<GatewayCredential, GatewayAuthError> {
-        self.gateway_credential(true)
+        self.gateway_credential(true, None)
+    }
+
+    fn refresh_if_needed_with_observer(
+        &self,
+        observer: &dyn RefreshObserver,
+    ) -> Result<GatewayCredential, GatewayAuthError> {
+        self.gateway_credential(false, Some(observer))
+    }
+
+    fn force_refresh_with_observer(
+        &self,
+        observer: &dyn RefreshObserver,
+    ) -> Result<GatewayCredential, GatewayAuthError> {
+        self.gateway_credential(true, Some(observer))
     }
 
     fn invalidate(&self) -> Result<(), GatewayAuthError> {

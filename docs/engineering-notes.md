@@ -28,6 +28,6 @@
 
 증상: Tauri 창이 닫혀도 socket server thread가 즉시 종료된다고 보장되지 않는다. 원인: 현재 `lib.rs`의 창 종료 경로는 sidecar를 멈추지만 socket server의 shutdown signal은 Ctrl+C 또는 SIGTERM을 기다리고, socket 파일 삭제도 server가 반환할 때 수행된다. 대응: lifecycle을 바꿀 때 sidecar 종료와 socket server 종료를 각각 검증하고, 정상 종료·강제 종료·이미 존재하는 socket 파일을 모두 확인한다.
 
-## 자동화된 테스트가 없다
+## 검증 환경별 테스트 차이
 
-증상: `rg`로 test/spec 파일을 찾으면 PyInstaller spec만 발견되고 Python·TypeScript·Rust 테스트는 없다. 원인: 현재 저장소가 실행·생성·패키징 명령 중심의 template이기 때문이다. 대응: 기능을 구현했다고 보고할 때는 실제 실행 명령과 수동 확인 범위를 적고, schema·Provider·lifecycle처럼 실패 비용이 큰 경로부터 자동 테스트를 추가한다.
+증상: Rust 회귀 테스트는 존재하지만 WSL에서 `cc` linker 또는 native dependency가 없으면 컴파일 단계에서 실행되지 않는다. 원인: Tauri 테스트가 Linux native toolchain과 Windows Credential 경계를 함께 포함하기 때문이다. 대응: WSL 실패를 통과로 기록하지 말고, Frontend build·formatter 결과와 분리해 기록한다. 최종 Provider·Credential 검증은 Windows MSVC 환경의 `cargo test`와 실제 OAuth·재시작·logout 수동 확인으로 완료한다.

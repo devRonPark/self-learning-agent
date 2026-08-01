@@ -1,3 +1,4 @@
+use crate::auth::token_lifecycle::RefreshObserver;
 use serde::{
     ser::{SerializeStruct, Serializer},
     Deserialize, Serialize,
@@ -17,7 +18,8 @@ use std::{
 pub const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 pub const DEFAULT_MODEL: &str = "gpt-5.4";
 const CODEX_INSTRUCTIONS: &str = "You are Codex.";
-const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(1);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GatewayRequest {
@@ -52,6 +54,26 @@ pub trait GatewayAuth: Send + Sync {
     fn refresh_if_needed(&self) -> Result<GatewayCredential, GatewayAuthError>;
     fn force_refresh(&self) -> Result<GatewayCredential, GatewayAuthError>;
     fn invalidate(&self) -> Result<(), GatewayAuthError>;
+
+    fn refresh_if_needed_with_observer(
+        &self,
+        observer: &dyn RefreshObserver,
+    ) -> Result<GatewayCredential, GatewayAuthError> {
+        observer.started();
+        let result = self.refresh_if_needed();
+        observer.finished();
+        result
+    }
+
+    fn force_refresh_with_observer(
+        &self,
+        observer: &dyn RefreshObserver,
+    ) -> Result<GatewayCredential, GatewayAuthError> {
+        observer.started();
+        let result = self.force_refresh();
+        observer.finished();
+        result
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +113,7 @@ pub struct UreqHttpTransport;
 impl HttpTransport for UreqHttpTransport {
     fn post(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         let agent = ureq::AgentBuilder::new()
+            .timeout_connect(CONNECT_TIMEOUT)
             .timeout_read(STREAM_READ_TIMEOUT)
             .build();
         let mut call = agent.post(request.url);
@@ -103,7 +126,14 @@ impl HttpTransport for UreqHttpTransport {
             Err(ureq::Error::Status(status, response)) => {
                 Ok(line_response(status, response.into_reader()))
             }
-            Err(ureq::Error::Transport(_)) => Err(TransportError::Temporary),
+            Err(ureq::Error::Transport(error)) => {
+                log::warn!(
+                    "Codex transport error kind={} message={:?}",
+                    error.kind(),
+                    error.message()
+                );
+                Err(TransportError::Temporary)
+            }
         }
     }
 }
@@ -334,6 +364,14 @@ where
     H: HttpTransport + 'static,
 {
     pub fn start(&self, request: GatewayRequest) -> GatewayRun {
+        self.start_with_observer(request, Arc::new(NoopRefreshObserver))
+    }
+
+    pub fn start_with_observer(
+        &self,
+        request: GatewayRequest,
+        refresh_observer: Arc<dyn RefreshObserver>,
+    ) -> GatewayRun {
         let (sender, receiver) = mpsc::channel();
         let cancel = GatewayCancel::new();
 
@@ -367,6 +405,7 @@ where
                 generation,
                 worker_cancel,
                 emitter,
+                refresh_observer,
             );
         });
 
@@ -378,6 +417,14 @@ where
     }
 }
 
+struct NoopRefreshObserver;
+
+impl RefreshObserver for NoopRefreshObserver {
+    fn started(&self) {}
+
+    fn finished(&self) {}
+}
+
 fn run_generation<A, H>(
     auth: &A,
     http: &H,
@@ -385,6 +432,7 @@ fn run_generation<A, H>(
     generation: u64,
     cancel: GatewayCancel,
     emitter: GatewayEmitter,
+    refresh_observer: Arc<dyn RefreshObserver>,
 ) where
     A: GatewayAuth,
     H: HttpTransport,
@@ -394,7 +442,7 @@ fn run_generation<A, H>(
         return;
     }
 
-    let first_credential = match auth.refresh_if_needed() {
+    let first_credential = match auth.refresh_if_needed_with_observer(refresh_observer.as_ref()) {
         Ok(credential) => credential,
         Err(error) => {
             emitter.send(failed(&request.request_id, generation, error.code()));
@@ -405,7 +453,7 @@ fn run_generation<A, H>(
 
     match http.post(http_request.clone()) {
         Ok(response) if response.status == 401 => {
-            let refreshed = match auth.force_refresh() {
+            let refreshed = match auth.force_refresh_with_observer(refresh_observer.as_ref()) {
                 Ok(credential) => credential,
                 Err(error) => {
                     emitter.send(failed(&request.request_id, generation, error.code()));
@@ -415,8 +463,11 @@ fn run_generation<A, H>(
             let retry = build_http_request(&request, &refreshed);
             match http.post(retry) {
                 Ok(response) if response.status == 401 => {
-                    let _ = auth.invalidate();
-                    emitter.send(failed(&request.request_id, generation, "reauth_required"));
+                    let code = match auth.invalidate() {
+                        Ok(()) => "reauth_required",
+                        Err(_) => "credential_delete_failed",
+                    };
+                    emitter.send(failed(&request.request_id, generation, code));
                 }
                 result => handle_http_result(result, request, generation, cancel, emitter),
             }
@@ -471,27 +522,38 @@ fn handle_http_result(
 ) {
     match result {
         Err(TransportError::Timeout | TransportError::Temporary) => {
-            emitter.send(failed(
+            log::warn!("Codex request transport failed before response");
+            emitter.send(failed_with_message(
                 &request.request_id,
                 generation,
                 "temporarily_unavailable",
+                "Could not reach ChatGPT before streaming started. Check the network connection and retry.",
             ));
         }
         Err(TransportError::Cancelled) => {
             emitter.send(cancelled(&request.request_id, generation));
         }
         Ok(response) if response.status == 429 || response.status >= 500 => {
-            emitter.send(failed(
+            log::warn!("Codex request returned HTTP {}", response.status);
+            let message = if response.status == 429 {
+                "ChatGPT rate limit reached (HTTP 429). Please retry later."
+            } else {
+                "ChatGPT server error. Please retry later."
+            };
+            emitter.send(failed_with_message(
                 &request.request_id,
                 generation,
                 "temporarily_unavailable",
+                message,
             ));
         }
         Ok(response) if (400..500).contains(&response.status) => {
-            emitter.send(failed(
+            log::warn!("Codex request returned HTTP {}", response.status);
+            emitter.send(failed_with_message(
                 &request.request_id,
                 generation,
                 "provider_request_failed",
+                "ChatGPT rejected the request. Check the selected model and account access.",
             ));
         }
         Ok(response) => stream_response(response, request, generation, cancel, emitter),
@@ -526,10 +588,12 @@ fn stream_response(
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(TransportError::Timeout | TransportError::Temporary) => {
-                emitter.send(failed(
+                log::warn!("Codex response stream interrupted");
+                emitter.send(failed_with_message(
                     &request.request_id,
                     generation,
                     "temporarily_unavailable",
+                    "ChatGPT response streaming was interrupted. Please retry.",
                 ));
                 return;
             }
@@ -658,11 +722,20 @@ fn error_code(value: &Value) -> &str {
 }
 
 pub(crate) fn failed(request_id: &str, generation: u64, code: &str) -> GatewayEnvelope {
+    failed_with_message(request_id, generation, code, error_message(code))
+}
+
+fn failed_with_message(
+    request_id: &str,
+    generation: u64,
+    code: &str,
+    message: &str,
+) -> GatewayEnvelope {
     GatewayEnvelope::Failed {
         request_id: request_id.to_string(),
         generation,
         code: code.to_string(),
-        message: error_message(code).to_string(),
+        message: message.to_string(),
     }
 }
 
@@ -670,6 +743,7 @@ pub(crate) fn error_message(code: &str) -> &str {
     match code {
         "busy" => "Another prompt is already running.",
         "reauth_required" => "Sign in to ChatGPT again.",
+        "credential_delete_failed" => "ChatGPT credentials could not be fully removed.",
         "temporarily_unavailable" => "ChatGPT is temporarily unavailable.",
         "provider_request_failed" => "ChatGPT rejected the request.",
         "stream_incomplete" => "The response stream ended before completion.",

@@ -30,8 +30,8 @@ setup:
 
 ##@ Development 🚀
 
-# Run the full app in development mode (Tauri + Frontend dev server)
-# Uses embedded Python for backend, no pre-built sidecar binary needed
+# Run the full app in development mode (Tauri + Frontend dev server).
+# Expects make fastapi in another terminal and disables packaged sidecar lookup.
 dev:
 	@echo "==> 🚀 Starting Tauri development mode..."
 	TAURI_CONFIG='{"bundle":{"externalBin":[]}}' cargo tauri dev
