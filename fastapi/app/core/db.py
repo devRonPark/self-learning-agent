@@ -3,7 +3,7 @@ from collections.abc import Generator
 
 from loguru import logger
 from sqlalchemy import event
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, create_engine, select
 
 from app.core.config import settings
 
@@ -22,13 +22,13 @@ engine = create_engine(
 if settings.ENVIRONMENT == "local":
 
     @event.listens_for(engine, "before_cursor_execute")
-    def before_cursor_execute(
-        conn, cursor, statement, parameters, context, executemany
-    ):
+    def before_cursor_execute(conn, *_args):
         conn.info.setdefault("query_start_time", []).append(time.time())
 
     @event.listens_for(engine, "after_cursor_execute")
-    def after_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+    def after_cursor_execute(
+        conn, _cursor, statement, parameters, _context, _executemany
+    ):
         total = (time.time() - conn.info["query_start_time"].pop(-1)) * 1000
         # Log SQL on single line with parameters
         sql = " ".join(statement.split())  # Collapse whitespace/newlines

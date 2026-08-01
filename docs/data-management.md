@@ -18,7 +18,7 @@ FastAPI는 SQLModel engine을 사용하고 SQLite foreign key, WAL, busy timeout
 make init-db
 ```
 
-현재 frozen sidecar는 Alembic upgrade 대신 SQLModel `create_all` 경로를 사용한다. 따라서 기존 사용자 DB의 versioned upgrade가 production에서 보장된다고 가정하지 않는다. 새 schema는 migration 파일, 빈 DB 적용, 기존 DB upgrade, 실패 시 데이터 보존을 함께 검증해야 한다.
+frozen sidecar도 Alembic `upgrade head`를 사용하므로 versioned upgrade 경로를 공유한다. startup migration이 실패하면 health bind 전에 process가 종료된다. 새 schema는 migration 파일, 빈 DB 적용, 기존 DB upgrade, 실패 시 데이터 보존을 함께 검증해야 하며, PyInstaller 산출물에는 `alembic.ini`와 migration script가 포함되어야 한다.
 
 ## OpenAPI client
 

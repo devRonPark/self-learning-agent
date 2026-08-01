@@ -4,9 +4,9 @@
 
 제품은 하나의 Tauri 데스크톱 프로세스와 그 안의 React WebView, 별도 FastAPI Python 프로세스로 나뉜다. React는 HTTP로 `127.0.0.1:1430`의 FastAPI를 호출하고, Tauri Rust 코드는 native window·tray·sidecar lifecycle을 담당한다. FastAPI가 창 제어를 요청할 때는 runtime 디렉터리의 `tauri-fastapi.sock` Unix socket으로 Tauri에 HTTP 형식의 메시지를 보낸다.
 
-개발에서는 Vite 서버와 `uvicorn --reload`가 별도로 실행된다. 배포에서는 Tauri가 PyInstaller로 만든 `fastapi-server`를 sidecar로 실행하고, Tauri 앱 데이터 경로를 `DATA_DIR`로 전달한다. Tauri는 `/api/v1/health`를 반복 확인한 뒤 준비 완료로 간주하며, 종료 시 sidecar에 SIGTERM을 보낸 뒤 필요한 경우 SIGKILL을 보낸다.
+개발에서는 Vite 서버와 `uvicorn --reload`가 별도로 실행된다. 배포에서는 Tauri가 PyInstaller로 만든 `fastapi-server`를 sidecar로 실행하고, Tauri 앱 데이터 경로를 `DATA_DIR`로 전달한다. FastAPI는 개발·frozen 양쪽에서 Alembic `upgrade head`와 초기화가 끝난 뒤에만 bind하며, Tauri는 `/api/v1/health`를 반복 확인한 뒤 준비 완료로 간주한다. 종료 시 sidecar에 SIGTERM을 보낸 뒤 필요한 경우 SIGKILL을 보낸다.
 
-FastAPI startup은 개발 경로에서 Alembic migration 및 초기 데이터 처리를 먼저 수행한 뒤 요청을 받는다. frozen sidecar에서는 현재 Alembic upgrade가 아니라 SQLModel `create_all` 경로를 사용한다. 현재 초기 데이터는 인증이 꺼진 경우 `local@desktop.app` 기본 사용자를 만든다. 이 사용자는 현재 템플릿 동작이며 최종 제품의 사용자 모델로 확정된 것이 아니다.
+FastAPI startup은 개발·frozen 양쪽에서 bind 전에 Alembic `upgrade head`와 초기 데이터 처리를 먼저 수행한다. frozen sidecar는 패키지에 포함된 `alembic.ini`와 migration resource를 사용한다. migration이 실패하면 요청을 받기 전에 sidecar가 종료된다. 현재 초기 데이터는 인증이 꺼진 경우 `local@desktop.app` 기본 사용자를 만든다. 이 사용자는 현재 템플릿 동작이며 최종 제품의 사용자 모델로 확정된 것이 아니다.
 
 ## 목표 구성
 
@@ -22,7 +22,7 @@ FastAPI startup은 개발 경로에서 Alembic migration 및 초기 데이터 �
 
 Google ADK Python은 Agent 실행과 Workflow orchestration 계층의 후보로 우선 검토한다. 채택하더라도 ADK는 Rust Local Model Gateway용 Custom LLM Adapter만 사용하고, ADK Session·State·Event는 실행 Context일 뿐 제품 데이터의 Source of Truth가 아니다. v0.1.0은 단일 Agent 또는 결정론적 Workflow만 허용한다. 다중 Agent, A2A, MCP, Vertex AI Agent Engine, Cloud Session, Cloud Memory는 구성에 포함하지 않는다. ADK 채택은 Custom LLM Adapter, Streaming, Tool Call, PyInstaller 패키징 Spike가 성공한 뒤 확정한다.
 
-현재 코드에는 ChatGPT OAuth·Credential lifecycle·Codex Gateway Spike와 Tauri 상태 화면이 구현되어 있다. 앱 복원은 Credential 복원·필요한 Refresh 뒤 `GET https://chatgpt.com/backend-api/models` 인증 Probe를 거쳐야만 connected가 된다. Probe 401과 손상·읽기 불가 Credential은 OS Credential cleanup을 수행하며, cleanup 실패는 다음 `get_auth_status` 호출에서 `credential_delete_failed`로 반환된다. Google ADK, Learning Workflow와 최종 제품 domain은 아직 구현되어 있지 않다. 현재 HTTP API는 여전히 사용자·아이템 템플릿을 중심으로 하므로, 목표 흐름이 구현되기 전까지 현재 화면과 목표 기능을 같은 것으로 간주하지 않는다.
+현재 코드에는 ChatGPT OAuth·Credential lifecycle·Codex Gateway Spike와 Tauri 상태 화면, Provider metadata·audit event API가 구현되어 있다. 앱 복원은 Credential 복원·필요한 Refresh 뒤 `GET https://chatgpt.com/backend-api/models` 인증 Probe를 거쳐야만 connected가 된다. Probe 401과 손상·읽기 불가 Credential은 OS Credential cleanup을 수행하며, cleanup 실패는 다음 `get_auth_status` 호출에서 `credential_delete_failed`로 반환된다. Google ADK, Learning Workflow와 최종 Learning domain은 아직 구현되어 있지 않다. 현재 HTTP API에는 여전히 사용자·아이템 템플릿 route도 남아 있으므로, 목표 학습 흐름과 현재 화면을 같은 것으로 간주하지 않는다.
 
 ## 구성 요소와 의존 방향
 

@@ -61,4 +61,4 @@ Tauri readiness는 두 번째 endpoint의 HTTP 200과 body를 사용한다. `win
 
 ## 향후 제품 계약의 경계
 
-학습 Session·Question·Answer, Provider 연결 metadata, Provider 선택과 실행 기록 endpoint는 아직 구현되지 않았으므로 현재 계약이 아니다. 구현할 때 화면은 local API 소비자이고, 원문 Credential과 SQLite 파일은 소비자 계약에 포함하지 않는다. Provider 호출 실패는 선택된 Provider의 실패로 반환하고 다른 Provider의 성공 응답으로 바꾸지 않는다.
+학습 Session·Question·Answer와 최종 Workflow endpoint는 아직 구현되지 않았으므로 현재 계약이 아니다. Provider 연결 metadata와 audit event의 현재 endpoint는 `provider_accounts.py`와 `audit_events.py`가 소유하며, `event_id` 및 `(request_id, sequence)` 재전송은 기존 record를 반환한다. 화면은 local API 소비자이고, 원문 Credential과 SQLite 파일은 소비자 계약에 포함하지 않는다. Provider 호출 실패는 선택된 Provider의 실패로 반환하고 다른 Provider의 성공 응답으로 바꾸지 않는다.

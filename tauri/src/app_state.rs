@@ -4,7 +4,7 @@ use crate::auth::{
     },
     jwt::{Clock, IdTokenValidator, JwtValidator, SystemClock, UreqJsonHttpClient},
     oauth::{AuthError, PendingOAuth, TokenExchanger, TokenResponse, UreqTokenExchanger},
-    probe::{ModelsProbe, UreqProbeHttpClient},
+    probe::{AuthProbe, ModelsProbe, UreqProbeHttpClient},
     token_lifecycle::{RefreshObserver, RestoreOutcome, TokenLifecycle, UreqRefreshHttpClient},
 };
 use crate::gateway::{
@@ -83,6 +83,7 @@ impl AppError {
                 "Stored ChatGPT credentials could not be read safely."
             }
             "credential_write_failed" => "ChatGPT credentials could not be stored safely.",
+            "metadata_persistence_failed" => "ChatGPT connection metadata could not be saved.",
             "jwt_invalid" => "ChatGPT returned an invalid identity token.",
             "callback_port_in_use" => "The ChatGPT sign-in callback port is already in use.",
             "oauth_cancelled" => "ChatGPT sign-in was cancelled.",
@@ -90,6 +91,8 @@ impl AppError {
             "oauth_browser_failed" => "The ChatGPT sign-in page could not be opened.",
             "token_exchange_failed" => "ChatGPT sign-in could not be completed.",
             "sidecar_unavailable" => "The local learning service is unavailable.",
+            "backend_unauthorized" => "The local learning service rejected this app session.",
+            "backend_forbidden" => "The local learning service denied this capability.",
             "socket_server_failed" => "Local window control is unavailable.",
             _ => "The ChatGPT operation failed.",
         };
@@ -118,6 +121,30 @@ pub struct ConnectedAuth {
     pub expires_at_unix_seconds: i64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderMetadata {
+    pub provider_type: String,
+    pub account_id: Option<String>,
+    pub connection_status: PersistentState,
+    pub expires_at_unix_seconds: Option<i64>,
+    pub last_error_code: Option<String>,
+}
+
+pub trait MetadataStore: Send + Sync {
+    fn get(&self, provider_type: &str) -> Result<Option<ProviderMetadata>, AppError>;
+    fn put(&self, metadata: ProviderMetadata) -> Result<(), AppError>;
+}
+
+struct NoopMetadataStore;
+impl MetadataStore for NoopMetadataStore {
+    fn get(&self, _provider_type: &str) -> Result<Option<ProviderMetadata>, AppError> {
+        Ok(None)
+    }
+    fn put(&self, _metadata: ProviderMetadata) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
 pub enum RestoreResult {
     Disconnected,
     Connected(ConnectedAuth),
@@ -135,6 +162,15 @@ pub trait AuthRuntime: Send + Sync {
     }
     fn store_oauth(&self, tokens: TokenResponse) -> Result<ConnectedAuth, AppError>;
     fn logout(&self) -> Result<(), AppError>;
+    fn finalize_connection(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn rollback_connection(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn recover_replacement(&self, _metadata_account_id: Option<&str>) -> Result<(), AppError> {
+        Ok(())
+    }
 }
 
 pub trait PromptBackend: Send + Sync {
@@ -170,6 +206,30 @@ pub trait StatusEventSink: Send + Sync {
     fn status_changed(&self, status: &AuthStatus);
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuditRecord {
+    pub event_id: String,
+    pub event_type: String,
+    pub provider_type: Option<String>,
+    pub account_id: Option<String>,
+    pub connection_status: Option<String>,
+    pub outcome: Option<String>,
+    pub error_code: Option<String>,
+    pub request_id: Option<String>,
+    pub sequence: Option<i32>,
+    pub retry_count: Option<i32>,
+    pub occurred_at: Option<String>,
+}
+
+pub trait AuditSink: Send + Sync {
+    fn record(&self, event: AuditRecord);
+}
+
+struct NoopAuditSink;
+impl AuditSink for NoopAuditSink {
+    fn record(&self, _event: AuditRecord) {}
+}
+
 pub trait PromptSink: Send + Sync {
     fn send(&self, envelope: GatewayEnvelope);
 }
@@ -188,8 +248,11 @@ struct AppStateInner {
     status: Mutex<AuthStatus>,
     pending_error: Mutex<Option<AppError>>,
     status_sink: Mutex<Option<Arc<dyn StatusEventSink>>>,
+    audit: Arc<dyn AuditSink>,
     active_prompt: Mutex<Option<ActivePrompt>>,
     pending_oauth: Arc<Mutex<PendingOAuth>>,
+    metadata: Arc<dyn MetadataStore>,
+    provider_generation: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -220,6 +283,21 @@ impl RefreshObserver for AppRefreshObserver {
         self.state
             .update_status(|status| status.execution_state = self.after.clone());
     }
+
+    fn succeeded(&self) {
+        self.state
+            .audit("refresh_succeeded", None, None, None, Some("success"));
+    }
+
+    fn failed(&self, error_code: &str) {
+        self.state.audit(
+            "refresh_failed",
+            None,
+            None,
+            Some(error_code),
+            Some("failure"),
+        );
+    }
 }
 
 impl AppState {
@@ -227,6 +305,21 @@ impl AppState {
         let auth = Arc::new(ProductionAuth::new());
         let prompts = Arc::new(CodexGateway::new(Arc::clone(&auth), UreqHttpTransport));
         Self::with_dependencies(auth, prompts)
+    }
+
+    pub fn production_with_metadata(metadata: Arc<dyn MetadataStore>) -> Self {
+        let auth = Arc::new(ProductionAuth::new());
+        let prompts = Arc::new(CodexGateway::new(Arc::clone(&auth), UreqHttpTransport));
+        Self::with_dependencies_and_metadata(auth, prompts, metadata)
+    }
+
+    pub fn production_with_metadata_and_audit(
+        metadata: Arc<dyn MetadataStore>,
+        audit: Arc<dyn AuditSink>,
+    ) -> Self {
+        let auth = Arc::new(ProductionAuth::new());
+        let prompts = Arc::new(CodexGateway::new(Arc::clone(&auth), UreqHttpTransport));
+        Self::with_audit_sink(auth, prompts, metadata, audit)
     }
 
     #[cfg(debug_assertions)]
@@ -238,6 +331,14 @@ impl AppState {
     }
 
     pub fn with_dependencies(auth: Arc<dyn AuthRuntime>, prompts: Arc<dyn PromptBackend>) -> Self {
+        Self::with_dependencies_and_metadata(auth, prompts, Arc::new(NoopMetadataStore))
+    }
+
+    pub fn with_dependencies_and_metadata(
+        auth: Arc<dyn AuthRuntime>,
+        prompts: Arc<dyn PromptBackend>,
+        metadata: Arc<dyn MetadataStore>,
+    ) -> Self {
         Self {
             inner: Arc::new(AppStateInner {
                 auth,
@@ -245,14 +346,45 @@ impl AppState {
                 status: Mutex::new(AuthStatus::default()),
                 pending_error: Mutex::new(None),
                 status_sink: Mutex::new(None),
+                audit: Arc::new(NoopAuditSink),
                 active_prompt: Mutex::new(None),
                 pending_oauth: Arc::new(Mutex::new(PendingOAuth::default())),
+                metadata,
+                provider_generation: AtomicU64::new(0),
             }),
         }
     }
 
+    pub fn with_audit_sink(
+        auth: Arc<dyn AuthRuntime>,
+        prompts: Arc<dyn PromptBackend>,
+        metadata: Arc<dyn MetadataStore>,
+        audit: Arc<dyn AuditSink>,
+    ) -> Self {
+        let mut state = Self::with_dependencies_and_metadata(auth, prompts, metadata);
+        Arc::get_mut(&mut state.inner)
+            .expect("new app state must be unique")
+            .audit = audit;
+        state
+    }
+
     pub fn bind_status_sink(&self, sink: Arc<dyn StatusEventSink>) {
         *self.inner.status_sink.lock().unwrap() = Some(sink);
+    }
+
+    pub fn provider_generation(&self) -> u64 {
+        self.inner.provider_generation.load(Ordering::Acquire)
+    }
+
+    fn begin_provider_operation(&self) -> u64 {
+        self.inner
+            .provider_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    fn generation_is_current(&self, generation: u64) -> bool {
+        self.provider_generation() == generation
     }
 
     pub fn status(&self) -> AuthStatus {
@@ -267,42 +399,116 @@ impl AppState {
     }
 
     pub fn restore(&self) {
+        let generation = self.begin_provider_operation();
         *self.inner.pending_error.lock().unwrap() = None;
         self.update_status(|status| status.execution_state = ExecutionState::Restoring);
+        let metadata_account_id = match self.inner.metadata.get("chatgpt") {
+            Ok(metadata) => metadata.and_then(|value| value.account_id),
+            Err(_) => {
+                self.audit(
+                    "credential_store_error",
+                    None,
+                    None,
+                    Some("metadata_read_failed"),
+                    Some("failure"),
+                );
+                self.update_status(|status| {
+                    status.persistent_state = PersistentState::TemporarilyUnavailable;
+                    status.execution_state = ExecutionState::Idle;
+                });
+                return;
+            }
+        };
+        if self
+            .inner
+            .auth
+            .recover_replacement(metadata_account_id.as_deref())
+            .is_err()
+        {
+            self.audit(
+                "credential_store_error",
+                None,
+                None,
+                Some("credential_recovery_failed"),
+                Some("failure"),
+            );
+            self.set_reauth_required();
+            return;
+        }
         match self
             .inner
             .auth
             .restore_with_observer(self.refresh_observer(ExecutionState::Restoring).as_ref())
         {
-            Ok(RestoreResult::Disconnected) => self.set_disconnected(),
-            Ok(RestoreResult::Connected(connected)) => {
-                self.set_connected(connected, PersistentState::Connected)
+            Ok(RestoreResult::Disconnected) if self.generation_is_current(generation) => {
+                self.set_disconnected()
             }
-            Ok(RestoreResult::TemporarilyUnavailable(connected)) => {
+            Ok(RestoreResult::Connected(connected)) if self.generation_is_current(generation) => {
+                self.restore_connected(generation, connected)
+            }
+            Ok(RestoreResult::TemporarilyUnavailable(connected))
+                if self.generation_is_current(generation) =>
+            {
                 self.set_connected(connected, PersistentState::TemporarilyUnavailable)
             }
-            Ok(RestoreResult::ReauthRequired) => self.set_reauth_required(),
-            Err(error) if error.code == "temporarily_unavailable" => {
+            Ok(RestoreResult::ReauthRequired) if self.generation_is_current(generation) => {
+                self.set_reauth_required()
+            }
+            Ok(_) => {}
+            Err(error)
+                if error.code == "temporarily_unavailable"
+                    && self.generation_is_current(generation) =>
+            {
+                self.audit(
+                    "refresh_failed",
+                    None,
+                    None,
+                    Some(&error.code),
+                    Some("failure"),
+                );
                 self.update_status(|status| {
                     status.persistent_state = PersistentState::TemporarilyUnavailable;
                     status.execution_state = ExecutionState::Idle;
                 });
             }
-            Err(error) if error.code == "credential_delete_failed" => {
+            Err(error)
+                if error.code == "credential_delete_failed"
+                    && self.generation_is_current(generation) =>
+            {
+                self.audit(
+                    "credential_store_error",
+                    None,
+                    None,
+                    Some(&error.code),
+                    Some("failure"),
+                );
                 *self.inner.pending_error.lock().unwrap() = Some(error);
                 self.set_reauth_required();
             }
-            Err(_) => self.set_reauth_required(),
+            Err(_) if self.generation_is_current(generation) => self.set_reauth_required(),
+            Err(_) => {}
         }
     }
 
     pub fn begin_oauth(&self) {
+        self.begin_provider_operation();
         self.inner.pending_oauth.lock().unwrap().cancel_active();
         self.update_status(|status| status.execution_state = ExecutionState::Connecting);
     }
 
     pub fn fail_oauth(&self) {
+        self.fail_oauth_with_code("oauth_failed");
+    }
+
+    pub fn fail_oauth_with_code(&self, code: &str) {
         self.inner.pending_oauth.lock().unwrap().cancel_active();
+        self.audit(
+            "provider_connection_failed",
+            None,
+            None,
+            Some(code),
+            Some("failure"),
+        );
         self.finish_oauth_failure();
     }
 
@@ -325,6 +531,7 @@ impl AppState {
         Arc::new(CompletingTokenExchanger {
             state: self.clone(),
             inner: UreqTokenExchanger,
+            generation: self.provider_generation(),
         })
     }
 
@@ -389,9 +596,16 @@ impl AppState {
 
         if !active.terminal_sent {
             active.sink.send(GatewayEnvelope::Cancelled {
-                request_id: active.request_id,
+                request_id: active.request_id.clone(),
                 generation: active.generation,
             });
+            self.audit(
+                "model_call_cancelled",
+                Some(&active.request_id),
+                Some(0),
+                None,
+                Some("cancelled"),
+            );
         }
         self.update_status(|status| status.execution_state = ExecutionState::Cancelling);
         active.cancel.cancel();
@@ -400,6 +614,7 @@ impl AppState {
     }
 
     pub fn logout(&self) -> Result<(), AppError> {
+        self.begin_provider_operation();
         let request_id = {
             self.inner
                 .active_prompt
@@ -416,9 +631,17 @@ impl AppState {
         match self.inner.auth.logout() {
             Ok(()) => {
                 self.set_disconnected();
+                self.audit("connection_disconnected", None, None, None, Some("success"));
                 Ok(())
             }
             Err(error) => {
+                self.audit(
+                    "credential_store_error",
+                    None,
+                    None,
+                    Some(&error.code),
+                    Some("failure"),
+                );
                 self.set_reauth_required();
                 Err(error)
             }
@@ -426,15 +649,98 @@ impl AppState {
     }
 
     pub(crate) fn complete_oauth(&self, tokens: TokenResponse) -> Result<(), AppError> {
+        self.complete_oauth_for_generation(tokens, self.provider_generation())
+    }
+
+    pub(crate) fn complete_oauth_for_generation(
+        &self,
+        tokens: TokenResponse,
+        generation: u64,
+    ) -> Result<(), AppError> {
+        if !self.generation_is_current(generation) {
+            return Err(AppError::from_code("oauth_cancelled"));
+        }
+        let previous_metadata = match self.inner.metadata.get("chatgpt") {
+            Ok(metadata) => metadata,
+            Err(error) => return Err(error),
+        };
         match self.inner.auth.store_oauth(tokens) {
             Ok(connected) => {
-                self.set_connected(connected, PersistentState::Connected);
-                Ok(())
+                let metadata = ProviderMetadata {
+                    provider_type: "chatgpt".to_string(),
+                    account_id: Some(connected.account_id.clone()),
+                    connection_status: PersistentState::Connected,
+                    expires_at_unix_seconds: Some(connected.expires_at_unix_seconds),
+                    last_error_code: None,
+                };
+                if persist_metadata_with_retry(self.inner.metadata.as_ref(), metadata).is_err() {
+                    self.audit(
+                        "credential_store_error",
+                        None,
+                        None,
+                        Some("metadata_persistence_failed"),
+                        Some("failure"),
+                    );
+                    self.rollback_oauth_replacement(previous_metadata.as_ref());
+                    self.update_status(|status| {
+                        status.persistent_state = PersistentState::TemporarilyUnavailable;
+                        status.execution_state = ExecutionState::Idle;
+                    });
+                    return Err(AppError::from_code("metadata_persistence_failed"));
+                }
+                if let Err(error) = self.inner.auth.finalize_connection() {
+                    self.audit(
+                        "credential_store_error",
+                        None,
+                        None,
+                        Some(&error.code),
+                        Some("failure"),
+                    );
+                    self.rollback_oauth_replacement(previous_metadata.as_ref());
+                    return Err(error);
+                }
+                if self.generation_is_current(generation) {
+                    self.set_connected(connected, PersistentState::Connected);
+                    self.audit(
+                        "provider_connection_succeeded",
+                        None,
+                        None,
+                        None,
+                        Some("success"),
+                    );
+                    Ok(())
+                } else {
+                    self.rollback_oauth_replacement(previous_metadata.as_ref());
+                    Err(AppError::from_code("oauth_cancelled"))
+                }
             }
             Err(error) => {
+                self.audit(
+                    "provider_connection_failed",
+                    None,
+                    None,
+                    Some(&error.code),
+                    Some("failure"),
+                );
                 self.finish_oauth_failure();
                 Err(error)
             }
+        }
+    }
+
+    fn rollback_oauth_replacement(&self, previous_metadata: Option<&ProviderMetadata>) {
+        let credential_rollback = self.inner.auth.rollback_connection();
+        let metadata_rollback = previous_metadata.map(|metadata| {
+            persist_metadata_with_retry(self.inner.metadata.as_ref(), metadata.clone())
+        });
+        if credential_rollback.is_err() || metadata_rollback.is_some_and(|result| result.is_err()) {
+            self.audit(
+                "credential_store_error",
+                None,
+                None,
+                Some("credential_recovery_failed"),
+                Some("failure"),
+            );
         }
     }
 
@@ -469,10 +775,28 @@ impl AppState {
         };
 
         let (sink, terminal, failure_code, request_id, generation) = result;
+        let succeeded = terminal
+            && failure_code.is_none()
+            && matches!(envelope, GatewayEnvelope::Completed { .. });
         sink.send(envelope);
         if terminal {
             if let Some(code) = failure_code {
+                self.audit(
+                    "model_call_failed",
+                    Some(&request_id),
+                    Some(0),
+                    Some(&code),
+                    Some("failure"),
+                );
                 self.apply_provider_failure(&code);
+            } else if succeeded {
+                self.audit(
+                    "model_call_succeeded",
+                    Some(&request_id),
+                    Some(0),
+                    None,
+                    Some("success"),
+                );
             }
             self.finish_generation(&request_id, generation);
         }
@@ -518,6 +842,9 @@ impl AppState {
             }),
             _ => {}
         }
+        if matches!(code, "reauth_required" | "credential_delete_failed") {
+            self.audit("reauth_required", None, None, Some(code), Some("failure"));
+        }
     }
 
     fn refresh_observer(&self, after: ExecutionState) -> Arc<dyn RefreshObserver> {
@@ -534,6 +861,47 @@ impl AppState {
             status.account_id = Some(connected.account_id);
             status.expires_at_unix_seconds = Some(connected.expires_at_unix_seconds);
         });
+    }
+
+    fn restore_connected(&self, generation: u64, connected: ConnectedAuth) {
+        let metadata = match self.inner.metadata.get("chatgpt") {
+            Ok(Some(metadata))
+                if metadata.provider_type == "chatgpt"
+                    && metadata.account_id.as_deref() == Some(connected.account_id.as_str()) =>
+            {
+                metadata
+            }
+            Ok(Some(_)) => {
+                self.set_reauth_required();
+                return;
+            }
+            Ok(None) => ProviderMetadata {
+                provider_type: "chatgpt".to_string(),
+                account_id: Some(connected.account_id.clone()),
+                connection_status: PersistentState::Connected,
+                expires_at_unix_seconds: Some(connected.expires_at_unix_seconds),
+                last_error_code: None,
+            },
+            Err(_) => {
+                self.set_reauth_required();
+                return;
+            }
+        };
+        if !self.generation_is_current(generation) {
+            return;
+        }
+        if persist_metadata_with_retry(self.inner.metadata.as_ref(), metadata).is_err() {
+            self.update_status(|status| {
+                status.persistent_state = PersistentState::TemporarilyUnavailable;
+                status.execution_state = ExecutionState::Idle;
+                status.account_id = Some(connected.account_id.clone());
+                status.expires_at_unix_seconds = Some(connected.expires_at_unix_seconds);
+            });
+            return;
+        }
+        if self.generation_is_current(generation) {
+            self.set_connected(connected, PersistentState::Connected);
+        }
     }
 
     fn set_disconnected(&self) {
@@ -554,6 +922,57 @@ impl AppState {
         });
     }
 
+    pub fn set_default_provider(&self, provider: &str) -> Result<AuthStatus, AppError> {
+        if provider != "chatgpt" {
+            return Err(AppError::from_code("provider_request_failed"));
+        }
+        self.update_status(|status| status.provider = provider.to_string());
+        self.audit(
+            "default_provider_changed",
+            None,
+            None,
+            None,
+            Some("success"),
+        );
+        Ok(self.status())
+    }
+
+    fn audit(
+        &self,
+        event_type: &str,
+        request_id: Option<&str>,
+        sequence: Option<i32>,
+        error_code: Option<&str>,
+        outcome: Option<&str>,
+    ) {
+        let status = self.status();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_secs())
+            .unwrap_or_default();
+        let sequence_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        self.inner.audit.record(AuditRecord {
+            event_id: format!("audit_{now:x}_{sequence_id:x}"),
+            event_type: event_type.to_string(),
+            provider_type: Some(status.provider),
+            account_id: status.account_id,
+            connection_status: Some(
+                serde_json::to_string(&status.persistent_state)
+                    .unwrap_or_default()
+                    .trim_matches('"')
+                    .to_string(),
+            ),
+            outcome: outcome.map(str::to_string),
+            error_code: error_code.map(str::to_string),
+            request_id: request_id.map(str::to_string),
+            sequence,
+            retry_count: None,
+            occurred_at: time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok(),
+        });
+    }
+
     fn update_status(&self, update: impl FnOnce(&mut AuthStatus)) {
         let changed = {
             let mut status = self.inner.status.lock().unwrap();
@@ -571,6 +990,23 @@ impl AppState {
             }
         }
     }
+}
+
+pub fn persist_metadata_with_retry(
+    store: &dyn MetadataStore,
+    mut metadata: ProviderMetadata,
+) -> Result<(), AppError> {
+    let mut last = AppError::from_code("metadata_persistence_failed");
+    for _attempt in 0..3 {
+        match store.put(metadata.clone()) {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error,
+        }
+        // The retry budget is deliberately bounded; callers retain the credential.
+        metadata.last_error_code = Some("metadata_persistence_failed".to_string());
+    }
+    let _ = last;
+    Err(AppError::from_code("metadata_persistence_failed"))
 }
 
 fn envelope_identity(envelope: &GatewayEnvelope) -> (&str, u64) {
@@ -612,6 +1048,7 @@ fn next_request_id() -> String {
 struct CompletingTokenExchanger {
     state: AppState,
     inner: UreqTokenExchanger,
+    generation: u64,
 }
 
 impl TokenExchanger for CompletingTokenExchanger {
@@ -621,7 +1058,7 @@ impl TokenExchanger for CompletingTokenExchanger {
     ) -> Result<TokenResponse, AuthError> {
         let tokens = self.inner.exchange_authorization_code(form)?;
         self.state
-            .complete_oauth(tokens.clone())
+            .complete_oauth_for_generation(tokens.clone(), self.generation)
             .map_err(|_| AuthError::token_exchange_failed())?;
         Ok(tokens)
     }
@@ -845,7 +1282,29 @@ impl AuthRuntime for ProductionAuth {
             expires_at_unix_seconds,
         )
         .map_err(map_store_error)?;
-        self.store.store(record).map_err(map_store_error)?;
+        if let Err(error) = self.store.stage_pending(&record) {
+            let _ = self.store.discard_replacement();
+            return Err(map_store_error(error));
+        }
+        match self.probe.probe(&record.access_token, &record.account_id) {
+            Ok(()) => {}
+            Err(crate::auth::probe::ProbeFailure::Transient) => {
+                let _ = self.store.discard_replacement();
+                return Err(AppError::from_code("temporarily_unavailable"));
+            }
+            Err(crate::auth::probe::ProbeFailure::Unauthorized) => {
+                let _ = self.store.discard_replacement();
+                return Err(AppError::from_code("reauth_required"));
+            }
+        }
+        if let Err(error) = self.store.backup_active() {
+            let _ = self.store.discard_replacement();
+            return Err(map_store_error(error));
+        }
+        if let Err(error) = self.store.activate_pending() {
+            let rollback = self.store.rollback_replacement();
+            return Err(map_store_error(rollback.err().unwrap_or(error)));
+        }
         Ok(ConnectedAuth {
             account_id: identity.account_id,
             expires_at_unix_seconds,
@@ -854,6 +1313,20 @@ impl AuthRuntime for ProductionAuth {
 
     fn logout(&self) -> Result<(), AppError> {
         self.store.logout().map_err(map_store_error)
+    }
+
+    fn finalize_connection(&self) -> Result<(), AppError> {
+        self.store.finish_replacement().map_err(map_store_error)
+    }
+
+    fn rollback_connection(&self) -> Result<(), AppError> {
+        self.store.rollback_replacement().map_err(map_store_error)
+    }
+
+    fn recover_replacement(&self, metadata_account_id: Option<&str>) -> Result<(), AppError> {
+        self.store
+            .recover_replacement(metadata_account_id)
+            .map_err(map_store_error)
     }
 }
 

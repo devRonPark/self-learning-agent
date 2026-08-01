@@ -1,8 +1,9 @@
+import secrets
 from collections.abc import Generator
 from typing import Annotated
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jwt.exceptions import InvalidTokenError
 from pydantic import ValidationError
@@ -71,6 +72,92 @@ def get_current_user(session: SessionDep, token: TokenDep) -> User:
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+def _require_internal_auth(
+    required_capability: str | None,
+    x_internal_auth: Annotated[str | None, Header()] = None,
+    x_internal_token: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
+    x_internal_capability: Annotated[str | None, Header()] = None,
+) -> None:
+    """Authenticate Tauri's local IPC calls without persisting the token."""
+    supplied = x_internal_auth or x_internal_token
+    if supplied is None and authorization and authorization.lower().startswith("bearer "):
+        supplied = authorization[7:]
+    if not supplied or not secrets.compare_digest(supplied, settings.INTERNAL_AUTH_TOKEN):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if required_capability is not None and x_internal_capability != required_capability:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Capability denied")
+    if x_internal_capability and x_internal_capability not in {
+        "provider-accounts:read",
+        "provider-accounts:write",
+        "audit-events:write",
+    }:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Capability denied")
+
+
+def require_internal_auth(
+    x_internal_auth: Annotated[str | None, Header()] = None,
+    x_internal_token: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
+    x_internal_capability: Annotated[str | None, Header()] = None,
+) -> None:
+    _require_internal_auth(
+        None, x_internal_auth, x_internal_token, authorization, x_internal_capability
+    )
+
+
+def require_provider_accounts_read(
+    x_internal_auth: Annotated[str | None, Header()] = None,
+    x_internal_token: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
+    x_internal_capability: Annotated[str | None, Header()] = None,
+) -> None:
+    _require_internal_auth(
+        "provider-accounts:read",
+        x_internal_auth,
+        x_internal_token,
+        authorization,
+        x_internal_capability,
+    )
+
+
+def require_provider_accounts_write(
+    x_internal_auth: Annotated[str | None, Header()] = None,
+    x_internal_token: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
+    x_internal_capability: Annotated[str | None, Header()] = None,
+) -> None:
+    _require_internal_auth(
+        "provider-accounts:write",
+        x_internal_auth,
+        x_internal_token,
+        authorization,
+        x_internal_capability,
+    )
+
+
+def require_audit_events_write(
+    x_internal_auth: Annotated[str | None, Header()] = None,
+    x_internal_token: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
+    x_internal_capability: Annotated[str | None, Header()] = None,
+) -> None:
+    _require_internal_auth(
+        "audit-events:write",
+        x_internal_auth,
+        x_internal_token,
+        authorization,
+        x_internal_capability,
+    )
+
+
+InternalAuth = Annotated[None, Depends(require_internal_auth)]
 
 
 def get_current_active_superuser(current_user: CurrentUser) -> User:
