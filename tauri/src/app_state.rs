@@ -660,6 +660,10 @@ impl AppState {
         if !self.generation_is_current(generation) {
             return Err(AppError::from_code("oauth_cancelled"));
         }
+        let previous_metadata = match self.inner.metadata.get("chatgpt") {
+            Ok(metadata) => metadata,
+            Err(error) => return Err(error),
+        };
         match self.inner.auth.store_oauth(tokens) {
             Ok(connected) => {
                 let metadata = ProviderMetadata {
@@ -677,7 +681,7 @@ impl AppState {
                         Some("metadata_persistence_failed"),
                         Some("failure"),
                     );
-                    let _ = self.inner.auth.rollback_connection();
+                    self.rollback_oauth_replacement(previous_metadata.as_ref());
                     self.update_status(|status| {
                         status.persistent_state = PersistentState::TemporarilyUnavailable;
                         status.execution_state = ExecutionState::Idle;
@@ -692,7 +696,7 @@ impl AppState {
                         Some(&error.code),
                         Some("failure"),
                     );
-                    let _ = self.inner.auth.rollback_connection();
+                    self.rollback_oauth_replacement(previous_metadata.as_ref());
                     return Err(error);
                 }
                 if self.generation_is_current(generation) {
@@ -706,7 +710,7 @@ impl AppState {
                     );
                     Ok(())
                 } else {
-                    let _ = self.inner.auth.rollback_connection();
+                    self.rollback_oauth_replacement(previous_metadata.as_ref());
                     Err(AppError::from_code("oauth_cancelled"))
                 }
             }
@@ -721,6 +725,22 @@ impl AppState {
                 self.finish_oauth_failure();
                 Err(error)
             }
+        }
+    }
+
+    fn rollback_oauth_replacement(&self, previous_metadata: Option<&ProviderMetadata>) {
+        let credential_rollback = self.inner.auth.rollback_connection();
+        let metadata_rollback = previous_metadata.map(|metadata| {
+            persist_metadata_with_retry(self.inner.metadata.as_ref(), metadata.clone())
+        });
+        if credential_rollback.is_err() || metadata_rollback.is_some_and(|result| result.is_err()) {
+            self.audit(
+                "credential_store_error",
+                None,
+                None,
+                Some("credential_recovery_failed"),
+                Some("failure"),
+            );
         }
     }
 
@@ -1262,24 +1282,29 @@ impl AuthRuntime for ProductionAuth {
             expires_at_unix_seconds,
         )
         .map_err(map_store_error)?;
-        self.store.stage_pending(&record).map_err(map_store_error)?;
+        if let Err(error) = self.store.stage_pending(&record) {
+            let _ = self.store.discard_replacement();
+            return Err(map_store_error(error));
+        }
         match self.probe.probe(&record.access_token, &record.account_id) {
             Ok(()) => {}
             Err(crate::auth::probe::ProbeFailure::Transient) => {
-                let _ = self
-                    .store
-                    .delete_slot(crate::auth::credential_store::CredentialSlot::Pending);
+                let _ = self.store.discard_replacement();
                 return Err(AppError::from_code("temporarily_unavailable"));
             }
             Err(crate::auth::probe::ProbeFailure::Unauthorized) => {
-                let _ = self
-                    .store
-                    .delete_slot(crate::auth::credential_store::CredentialSlot::Pending);
+                let _ = self.store.discard_replacement();
                 return Err(AppError::from_code("reauth_required"));
             }
         }
-        self.store.backup_active().map_err(map_store_error)?;
-        self.store.activate_pending().map_err(map_store_error)?;
+        if let Err(error) = self.store.backup_active() {
+            let _ = self.store.discard_replacement();
+            return Err(map_store_error(error));
+        }
+        if let Err(error) = self.store.activate_pending() {
+            let rollback = self.store.rollback_replacement();
+            return Err(map_store_error(rollback.err().unwrap_or(error)));
+        }
         Ok(ConnectedAuth {
             account_id: identity.account_id,
             expires_at_unix_seconds,

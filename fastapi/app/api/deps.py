@@ -74,7 +74,8 @@ def get_current_user(session: SessionDep, token: TokenDep) -> User:
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
 
-def require_internal_auth(
+def _require_internal_auth(
+    required_capability: str | None,
     x_internal_auth: Annotated[str | None, Header()] = None,
     x_internal_token: Annotated[str | None, Header()] = None,
     authorization: Annotated[str | None, Header()] = None,
@@ -90,12 +91,70 @@ def require_internal_auth(
             detail="Not authenticated",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if required_capability is not None and x_internal_capability != required_capability:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Capability denied")
     if x_internal_capability and x_internal_capability not in {
         "provider-accounts:read",
         "provider-accounts:write",
         "audit-events:write",
     }:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Capability denied")
+
+
+def require_internal_auth(
+    x_internal_auth: Annotated[str | None, Header()] = None,
+    x_internal_token: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
+    x_internal_capability: Annotated[str | None, Header()] = None,
+) -> None:
+    _require_internal_auth(
+        None, x_internal_auth, x_internal_token, authorization, x_internal_capability
+    )
+
+
+def require_provider_accounts_read(
+    x_internal_auth: Annotated[str | None, Header()] = None,
+    x_internal_token: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
+    x_internal_capability: Annotated[str | None, Header()] = None,
+) -> None:
+    _require_internal_auth(
+        "provider-accounts:read",
+        x_internal_auth,
+        x_internal_token,
+        authorization,
+        x_internal_capability,
+    )
+
+
+def require_provider_accounts_write(
+    x_internal_auth: Annotated[str | None, Header()] = None,
+    x_internal_token: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
+    x_internal_capability: Annotated[str | None, Header()] = None,
+) -> None:
+    _require_internal_auth(
+        "provider-accounts:write",
+        x_internal_auth,
+        x_internal_token,
+        authorization,
+        x_internal_capability,
+    )
+
+
+def require_audit_events_write(
+    x_internal_auth: Annotated[str | None, Header()] = None,
+    x_internal_token: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
+    x_internal_capability: Annotated[str | None, Header()] = None,
+) -> None:
+    _require_internal_auth(
+        "audit-events:write",
+        x_internal_auth,
+        x_internal_token,
+        authorization,
+        x_internal_capability,
+    )
 
 
 InternalAuth = Annotated[None, Depends(require_internal_auth)]

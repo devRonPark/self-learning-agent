@@ -1,7 +1,11 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import select
 
-from app.api.deps import InternalAuth, SessionDep
+from app.api.deps import (
+    SessionDep,
+    require_provider_accounts_read,
+    require_provider_accounts_write,
+)
 from app.models import (
     ModelProviderAccount,
     ModelProviderAccountPublic,
@@ -13,7 +17,7 @@ router = APIRouter(prefix="/provider-accounts", tags=["provider-accounts"])
 
 @router.get("/{provider_type}", response_model=ModelProviderAccountPublic)
 def get_provider_account(
-    provider_type: str, session: SessionDep, _auth: InternalAuth
+    provider_type: str, session: SessionDep, _auth: None = Depends(require_provider_accounts_read)
 ) -> ModelProviderAccount:
     account = session.exec(
         select(ModelProviderAccount).where(
@@ -30,7 +34,7 @@ def put_provider_account(
     provider_type: str,
     update: ModelProviderAccountUpdate,
     session: SessionDep,
-    _auth: InternalAuth,
+    _auth: None = Depends(require_provider_accounts_write),
 ) -> ModelProviderAccount:
     account = session.exec(
         select(ModelProviderAccount).where(

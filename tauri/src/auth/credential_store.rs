@@ -316,12 +316,16 @@ impl<B: CredentialBackend> CredentialStore<B> {
         Ok(pending)
     }
 
+    /// Remove replacement markers without touching the active credential slots.
+    pub fn discard_replacement(&self) -> Result<(), CredentialStoreError> {
+        self.backend.delete(CredentialSlot::Pending)?;
+        self.backend.delete(CredentialSlot::Backup)?;
+        Ok(())
+    }
+
     pub fn rollback_replacement(&self) -> Result<(), CredentialStoreError> {
         let Some(backup) = self.backup()? else {
-            self.backend.delete(CredentialSlot::A)?;
-            self.backend.delete(CredentialSlot::B)?;
-            self.backend.delete(CredentialSlot::Pending)?;
-            return Ok(());
+            return self.discard_replacement();
         };
         self.backend.delete(CredentialSlot::A)?;
         self.backend.delete(CredentialSlot::B)?;
@@ -990,6 +994,31 @@ mod tests {
         store.activate_pending().unwrap();
         assert_eq!(store.current().unwrap().unwrap().generation, 2);
         store.rollback_replacement().unwrap();
+        assert_eq!(store.current().unwrap().unwrap().generation, 1);
+        assert!(store.pending().unwrap().is_none());
+        assert!(store.backup().unwrap().is_none());
+    }
+
+    #[test]
+    fn activation_failure_restores_active_and_removes_replacement_markers() {
+        let mut backend = FakeCredentialBackend::default();
+        backend.put_raw(
+            CredentialSlot::A,
+            record(1, "old_access", "old_refresh")
+                .to_canonical_json_bytes()
+                .unwrap(),
+        );
+        backend.fail_next_delete(CredentialSlot::A);
+        let store = CredentialStore::new(backend);
+
+        store
+            .stage_pending(&record(2, "new_access", "new_refresh"))
+            .unwrap();
+        store.backup_active().unwrap();
+        let activation_error = store.activate_pending().expect_err("activation fails");
+        assert_eq!(activation_error.code(), "credential_delete_failed");
+
+        store.rollback_replacement().expect("rollback succeeds");
         assert_eq!(store.current().unwrap().unwrap().generation, 1);
         assert!(store.pending().unwrap().is_none());
         assert!(store.backup().unwrap().is_none());

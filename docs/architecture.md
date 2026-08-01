@@ -6,7 +6,7 @@
 
 개발에서는 Vite 서버와 `uvicorn --reload`가 별도로 실행된다. 배포에서는 Tauri가 PyInstaller로 만든 `fastapi-server`를 sidecar로 실행하고, Tauri 앱 데이터 경로를 `DATA_DIR`로 전달한다. FastAPI는 개발·frozen 양쪽에서 Alembic `upgrade head`와 초기화가 끝난 뒤에만 bind하며, Tauri는 `/api/v1/health`를 반복 확인한 뒤 준비 완료로 간주한다. 종료 시 sidecar에 SIGTERM을 보낸 뒤 필요한 경우 SIGKILL을 보낸다.
 
-FastAPI startup은 개발 경로에서 Alembic migration 및 초기 데이터 처리를 먼저 수행한 뒤 요청을 받는다. frozen sidecar에서는 현재 Alembic upgrade가 아니라 SQLModel `create_all` 경로를 사용한다. 현재 초기 데이터는 인증이 꺼진 경우 `local@desktop.app` 기본 사용자를 만든다. 이 사용자는 현재 템플릿 동작이며 최종 제품의 사용자 모델로 확정된 것이 아니다.
+FastAPI startup은 개발·frozen 양쪽에서 bind 전에 Alembic `upgrade head`와 초기 데이터 처리를 먼저 수행한다. frozen sidecar는 패키지에 포함된 `alembic.ini`와 migration resource를 사용한다. migration이 실패하면 요청을 받기 전에 sidecar가 종료된다. 현재 초기 데이터는 인증이 꺼진 경우 `local@desktop.app` 기본 사용자를 만든다. 이 사용자는 현재 템플릿 동작이며 최종 제품의 사용자 모델로 확정된 것이 아니다.
 
 ## 목표 구성
 
