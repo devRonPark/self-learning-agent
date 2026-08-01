@@ -1,5 +1,13 @@
 # 해결되지 않은 문제
 
+## Git 실행 파일은 설치되어 있으나 현재 Codex 프로세스의 PATH가 오래된 상태
+
+- 확인일: 2026-08-01
+- 증상: `git` 명령은 찾지 못했지만 `C:\Program Files\Git\cmd\git.exe`는 존재하고 `git version 2.55.0.windows.3`을 반환함.
+- 원인: 사용자 PATH에는 `C:\Program Files\Git\cmd`가 이미 등록되어 있으나, 현재 Codex/PowerShell 프로세스가 시작될 때의 PATH에는 해당 항목이 반영되지 않음.
+- 영향: ready 작업이 Git 미설치로 오판되어 중단될 수 있음. Git 재설치가 필요한 상태는 아님.
+- 해결/운영: 새 Codex 세션 또는 새 PowerShell 프로세스를 시작해 PATH를 다시 읽는다. 세션을 재시작하기 전에는 `C:\Program Files\Git\cmd\git.exe`를 명시해 저장소를 확인한다.
+
 ## Code Review Graph Git hook 미설치
 
 - 조건: Windows 환경에서 `code-review-graph install --platform codex` 실행.
