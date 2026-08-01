@@ -166,10 +166,12 @@ class AuditEventBase(SQLModel):
     event_id: str = Field(min_length=1, max_length=255)
     request_id: str | None = Field(default=None, max_length=255)
     sequence: int | None = Field(default=None, ge=0)
+    retry_count: int | None = Field(default=None, ge=0)
     event_type: str = Field(min_length=1, max_length=128)
     provider_type: str | None = Field(default=None, max_length=64)
     account_id: str | None = Field(default=None, max_length=255)
-    status: str | None = Field(default=None, max_length=64)
+    connection_status: str | None = Field(default=None, max_length=64)
+    outcome: str | None = Field(default=None, max_length=64)
     error_code: str | None = Field(default=None, max_length=128)
     occurred_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
 

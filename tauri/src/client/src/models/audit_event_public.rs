@@ -19,14 +19,18 @@ pub struct AuditEventPublic {
     pub request_id: Option<Option<String>>,
     #[serde(rename = "sequence", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
     pub sequence: Option<Option<i32>>,
+    #[serde(rename = "retry_count", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub retry_count: Option<Option<i32>>,
     #[serde(rename = "event_type")]
     pub event_type: String,
     #[serde(rename = "provider_type", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
     pub provider_type: Option<Option<String>>,
     #[serde(rename = "account_id", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
     pub account_id: Option<Option<String>>,
-    #[serde(rename = "status", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
-    pub status: Option<Option<String>>,
+    #[serde(rename = "connection_status", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub connection_status: Option<Option<String>>,
+    #[serde(rename = "outcome", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Option<String>>,
     #[serde(rename = "error_code", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
     pub error_code: Option<Option<String>>,
     #[serde(rename = "occurred_at", default, with = "::serde_with::rust::double_option", skip_serializing_if = "Option::is_none")]
@@ -43,10 +47,12 @@ impl AuditEventPublic {
             event_id,
             request_id: None,
             sequence: None,
+            retry_count: None,
             event_type,
             provider_type: None,
             account_id: None,
-            status: None,
+            connection_status: None,
+            outcome: None,
             error_code: None,
             occurred_at: None,
             id,

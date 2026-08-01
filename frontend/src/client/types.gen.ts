@@ -4,10 +4,12 @@ export type AuditEventCreate = {
     event_id: string;
     request_id?: (string | null);
     sequence?: (number | null);
+    retry_count?: (number | null);
     event_type: string;
     provider_type?: (string | null);
     account_id?: (string | null);
-    status?: (string | null);
+    connection_status?: (string | null);
+    outcome?: (string | null);
     error_code?: (string | null);
     occurred_at?: (string | null);
 };
@@ -16,10 +18,12 @@ export type AuditEventPublic = {
     event_id: string;
     request_id?: (string | null);
     sequence?: (number | null);
+    retry_count?: (number | null);
     event_type: string;
     provider_type?: (string | null);
     account_id?: (string | null);
-    status?: (string | null);
+    connection_status?: (string | null);
+    outcome?: (string | null);
     error_code?: (string | null);
     occurred_at?: (string | null);
     id: string;

@@ -32,6 +32,18 @@ export const AuditEventCreateSchema = {
             ],
             title: 'Sequence'
         },
+        retry_count: {
+            anyOf: [
+                {
+                    type: 'integer',
+                    minimum: 0
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Retry Count'
+        },
         event_type: {
             type: 'string',
             maxLength: 128,
@@ -62,7 +74,7 @@ export const AuditEventCreateSchema = {
             ],
             title: 'Account Id'
         },
-        status: {
+        connection_status: {
             anyOf: [
                 {
                     type: 'string',
@@ -72,7 +84,19 @@ export const AuditEventCreateSchema = {
                     type: 'null'
                 }
             ],
-            title: 'Status'
+            title: 'Connection Status'
+        },
+        outcome: {
+            anyOf: [
+                {
+                    type: 'string',
+                    maxLength: 64
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Outcome'
         },
         error_code: {
             anyOf: [
@@ -137,6 +161,18 @@ export const AuditEventPublicSchema = {
             ],
             title: 'Sequence'
         },
+        retry_count: {
+            anyOf: [
+                {
+                    type: 'integer',
+                    minimum: 0
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Retry Count'
+        },
         event_type: {
             type: 'string',
             maxLength: 128,
@@ -167,7 +203,7 @@ export const AuditEventPublicSchema = {
             ],
             title: 'Account Id'
         },
-        status: {
+        connection_status: {
             anyOf: [
                 {
                     type: 'string',
@@ -177,7 +213,19 @@ export const AuditEventPublicSchema = {
                     type: 'null'
                 }
             ],
-            title: 'Status'
+            title: 'Connection Status'
+        },
+        outcome: {
+            anyOf: [
+                {
+                    type: 'string',
+                    maxLength: 64
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Outcome'
         },
         error_code: {
             anyOf: [

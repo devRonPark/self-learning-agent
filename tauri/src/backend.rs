@@ -1,6 +1,6 @@
 use crate::config::SETTINGS;
 use crate::{
-    app_state::{MetadataStore, PersistentState, ProviderMetadata},
+    app_state::{AuditRecord, AuditSink, MetadataStore, PersistentState, ProviderMetadata},
     AppError,
 };
 use client::apis::{self, configuration::Configuration};
@@ -51,6 +51,41 @@ pub(crate) struct BackendClient {
 /// provider metadata on the sidecar boundary and never handles credentials.
 pub(crate) struct BackendMetadataStore {
     client: BackendClient,
+}
+
+pub(crate) struct BackendAuditSink {
+    client: BackendClient,
+}
+
+impl BackendAuditSink {
+    pub(crate) fn new(client: BackendClient) -> Self {
+        Self { client }
+    }
+}
+
+impl AuditSink for BackendAuditSink {
+    fn record(&self, event: AuditRecord) {
+        let client = self.client.clone();
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(_) => return,
+            };
+            let _ = runtime.block_on(client.create_audit_event(models::AuditEventCreate {
+                event_id: event.event_id,
+                request_id: event.request_id.map(Some),
+                sequence: event.sequence.map(Some),
+                retry_count: event.retry_count.map(Some),
+                event_type: event.event_type,
+                provider_type: event.provider_type.map(Some),
+                account_id: event.account_id.map(Some),
+                connection_status: event.connection_status.map(Some),
+                outcome: event.outcome.map(Some),
+                error_code: event.error_code.map(Some),
+                occurred_at: event.occurred_at.map(Some),
+            }));
+        });
+    }
 }
 
 impl BackendMetadataStore {
@@ -227,10 +262,12 @@ pub(crate) struct AuditEventRequest {
     pub event_id: String,
     pub request_id: Option<Option<String>>,
     pub sequence: Option<Option<i32>>,
+    pub retry_count: Option<Option<i32>>,
     pub event_type: String,
     pub provider_type: Option<Option<String>>,
     pub account_id: Option<Option<String>>,
-    pub status: Option<Option<String>>,
+    pub connection_status: Option<Option<String>>,
+    pub outcome: Option<Option<String>>,
     pub error_code: Option<Option<String>>,
     pub occurred_at: Option<Option<String>>,
 }
@@ -241,10 +278,12 @@ impl From<AuditEventRequest> for models::AuditEventCreate {
             event_id: value.event_id,
             request_id: value.request_id,
             sequence: value.sequence,
+            retry_count: value.retry_count,
             event_type: value.event_type,
             provider_type: value.provider_type,
             account_id: value.account_id,
-            status: value.status,
+            connection_status: value.connection_status,
+            outcome: value.outcome,
             error_code: value.error_code,
             occurred_at: value.occurred_at,
         }

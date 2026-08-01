@@ -25,6 +25,8 @@ pub trait RefreshHttpClient: Send + Sync {
 pub trait RefreshObserver: Send + Sync {
     fn started(&self);
     fn finished(&self);
+    fn succeeded(&self) {}
+    fn failed(&self, _error_code: &str) {}
 }
 
 pub struct UreqRefreshHttpClient;
@@ -293,6 +295,10 @@ where
         }
         let result = self.refresh_credential(&current, now);
         if let Some(observer) = observer {
+            match &result {
+                Ok(_) => observer.succeeded(),
+                Err(error) => observer.failed(error.code()),
+            }
             observer.finished();
         }
         result

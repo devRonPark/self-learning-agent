@@ -57,7 +57,8 @@ def test_audit_idempotency_and_sensitive_fields(monkeypatch):
         "sequence": 0,
         "event_type": "provider_verified",
         "provider_type": "chatgpt",
-        "status": "success",
+        "connection_status": "connected",
+        "outcome": "success",
     }
     try:
         with TestClient(app) as client:

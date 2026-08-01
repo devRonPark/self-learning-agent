@@ -131,6 +131,12 @@ function ChatGptSpike() {
       setResponse("")
     })
 
+  const retryProvider = () =>
+    run(async () => {
+      const next = await invoke<AuthStatus>("retry_provider")
+      setStatus(next)
+    })
+
   const submitPrompt = () =>
     run(async () => {
       if (!prompt.trim()) {
@@ -245,6 +251,16 @@ function ChatGptSpike() {
             >
               로그아웃
             </Button>
+            {status.persistent_state === "temporarily_unavailable" && (
+              <Button variant="outline" onClick={retryProvider}>
+                재시도
+              </Button>
+            )}
+            {status.persistent_state === "reauth_required" && (
+              <Button variant="outline" onClick={startOAuth}>
+                다시 인증
+              </Button>
+            )}
           </div>
         </div>
 

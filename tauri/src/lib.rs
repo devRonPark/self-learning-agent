@@ -28,7 +28,7 @@ use socket_server::remove_socket_path;
 #[cfg(not(debug_assertions))]
 use backend::sidecar_environment;
 use backend::{
-    AuditEventRequest, BackendClient, BackendMetadataStore, InternalToken,
+    AuditEventRequest, BackendAuditSink, BackendClient, BackendMetadataStore, InternalToken,
     ProviderAccountUpdateRequest,
 };
 use config::{Settings, SETTINGS};
@@ -275,7 +275,7 @@ async fn start_chatgpt_oauth(
         Arc::clone(&pending),
         state.completing_exchanger(),
         generation,
-        Arc::new(move || failure_state.fail_oauth()),
+        Arc::new(move || failure_state.fail_oauth_with_code("oauth_cancelled")),
     )
     .await
     {
@@ -303,6 +303,20 @@ async fn start_chatgpt_oauth(
 #[tauri::command]
 fn get_auth_status(state: State<'_, AppState>) -> Result<AuthStatus, AppError> {
     state.auth_status()
+}
+
+#[tauri::command]
+fn retry_provider(state: State<'_, AppState>) -> Result<AuthStatus, AppError> {
+    state.restore();
+    state.auth_status()
+}
+
+#[tauri::command]
+fn set_default_provider(
+    provider: String,
+    state: State<'_, AppState>,
+) -> Result<AuthStatus, AppError> {
+    state.set_default_provider(&provider)
 }
 
 #[tauri::command]
@@ -400,16 +414,22 @@ pub fn run() {
                 if std::env::var("SELF_LEARNING_E2E").as_deref() == Ok("1") {
                     AppState::e2e_mock()
                 } else {
-                    AppState::production_with_metadata(Arc::new(BackendMetadataStore::new(
-                        BackendClient::new(Arc::clone(&internal_token)),
-                    )))
+                    {
+                        let client = BackendClient::new(Arc::clone(&internal_token));
+                        AppState::production_with_metadata_and_audit(
+                            Arc::new(BackendMetadataStore::new(client.clone())),
+                            Arc::new(BackendAuditSink::new(client)),
+                        )
+                    }
                 }
             }
             #[cfg(not(debug_assertions))]
             {
-                AppState::production_with_metadata(Arc::new(BackendMetadataStore::new(
-                    BackendClient::new(Arc::clone(&internal_token)),
-                )))
+                let client = BackendClient::new(Arc::clone(&internal_token));
+                AppState::production_with_metadata_and_audit(
+                    Arc::new(BackendMetadataStore::new(client.clone())),
+                    Arc::new(BackendAuditSink::new(client)),
+                )
             }
         })
         .manage(SocketServerState::default())
@@ -465,6 +485,8 @@ pub fn run() {
             toggle_window_maximize,
             start_chatgpt_oauth,
             get_auth_status,
+            retry_provider,
+            set_default_provider,
             logout,
             start_codex_prompt,
             cancel_codex_prompt,

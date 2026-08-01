@@ -61,6 +61,10 @@ pub trait GatewayAuth: Send + Sync {
     ) -> Result<GatewayCredential, GatewayAuthError> {
         observer.started();
         let result = self.refresh_if_needed();
+        match &result {
+            Ok(_) => observer.succeeded(),
+            Err(error) => observer.failed(error.code()),
+        }
         observer.finished();
         result
     }
@@ -71,6 +75,10 @@ pub trait GatewayAuth: Send + Sync {
     ) -> Result<GatewayCredential, GatewayAuthError> {
         observer.started();
         let result = self.force_refresh();
+        match &result {
+            Ok(_) => observer.succeeded(),
+            Err(error) => observer.failed(error.code()),
+        }
         observer.finished();
         result
     }
