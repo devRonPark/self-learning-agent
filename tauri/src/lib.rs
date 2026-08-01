@@ -37,7 +37,7 @@ use socket_server::{start_socket_server, stop_socket_server, SocketServerState};
 use app_state::{AppError, AppState, AuthStatus, PromptSink, StatusEventSink};
 use auth::callback_server::LoopbackCallbackListener;
 use auth::oauth::{AuthErrorCode, TokenResponse};
-use gateway::GatewayEnvelope;
+use gateway::{GatewayEnvelope, GatewayHttpState};
 
 // Global state to hold the sidecar process handle
 struct SidecarState {
@@ -135,8 +135,9 @@ fn start_backend(app: &tauri::AppHandle) -> Result<(), String> {
 
             // Set environment variables for the sidecar
             let state = app.state::<SidecarState>();
-            let env: HashMap<String, String> =
+            let mut env: HashMap<String, String> =
                 sidecar_environment(&data_dir, &state.internal_token);
+            app.state::<GatewayHttpState>().append_environment(&mut env);
 
             // Spawn the sidecar
             let (_rx, child) = app
@@ -200,6 +201,10 @@ fn stop_backend(app: &tauri::AppHandle) {
             terminate_sidecar_child(child);
         }
     }
+}
+
+fn stop_gateway(app: &tauri::AppHandle) {
+    app.state::<GatewayHttpState>().stop();
 }
 
 /// Get the app data directory path
@@ -433,7 +438,12 @@ pub fn run() {
             }
         })
         .manage(SocketServerState::default())
+        .manage(GatewayHttpState::default())
         .setup(|app| {
+            let app_state = (*app.state::<AppState>()).clone();
+            app.state::<GatewayHttpState>()
+                .start(app_state)
+                .map_err(startup_backend_error)?;
             // Start backend on app setup
             if let Err(e) = start_backend(app.handle()) {
                 return Err(startup_backend_error(e).into());
@@ -465,6 +475,7 @@ pub fn run() {
                 }
             }
             "quit" => {
+                stop_gateway(app.app_handle());
                 stop_backend(app.app_handle());
                 stop_socket_server(app.app_handle());
                 app.exit(0);
@@ -475,6 +486,7 @@ pub fn run() {
             // Handle window close event
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 log::info!("Window close requested, stopping sidecar...");
+                stop_gateway(app.app_handle());
                 stop_backend(app.app_handle());
                 stop_socket_server(app.app_handle());
             }

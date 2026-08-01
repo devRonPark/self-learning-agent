@@ -19,3 +19,4 @@
 ## 테스트
 
 새 기능은 빈 DB migration, 기존 DB upgrade, SQLite lock·WAL, loopback health, 잘못된 입력, Provider 실패·재시도·민감정보 비기록을 검증해야 한다. Agent framework Spike를 추가하면 Custom LLM Adapter, Streaming, Tool Call, PyInstaller 패키징을 함께 확인한다. frozen sidecar와 개발 uvicorn은 같은 Alembic schema 준비 경로를 사용하지만 packaged resource 포함 여부는 별도로 확인한다. 현재 migration/provider/audit 회귀 test가 있으나 목표 Learning domain 자동 test는 아직 없다.
+Rust Local Model Gateway를 소비하는 Python Test Client는 `tests/gateway_client.py`에 둔다. Client는 실행 환경의 Gateway URL과 Token을 사용해 health·Responses SSE·cancel을 검증하지만 Credential·Provider 분기·Refresh를 소유하지 않는다. Token과 Prompt/Response 전문은 테스트 출력에 남기지 않는다. Python Agent와 Google ADK Workflow는 이 모듈의 범위가 아니다.

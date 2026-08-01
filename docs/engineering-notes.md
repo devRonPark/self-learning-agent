@@ -31,3 +31,10 @@
 ## 검증 환경별 테스트 차이
 
 증상: Rust 회귀 테스트는 존재하지만 WSL에서 `cc` linker 또는 native dependency가 없으면 컴파일 단계에서 실행되지 않는다. 원인: Tauri 테스트가 Linux native toolchain과 Windows Credential 경계를 함께 포함하기 때문이다. 대응: WSL 실패를 통과로 기록하지 말고, Frontend build·formatter 결과와 분리해 기록한다. 최종 Provider·Credential 검증은 Windows MSVC 환경의 `cargo test`와 실제 OAuth·재시작·logout 수동 확인으로 완료한다.
+## Gateway의 sidecar 환경 전달 순서
+
+증상: Python sidecar가 Gateway URL 또는 Token 없이 시작하면 내부 모델 호출을 할 수 없다. 원인은 Tauri setup이 Gateway를 sidecar보다 늦게 열거나 production spawn 환경에 실행 정보를 추가하지 않는 것이다. 대응: Gateway bind와 Token 생성이 먼저 성공한 뒤에만 sidecar를 spawn하고 `LOCAL_MODEL_GATEWAY_URL`, `LOCAL_MODEL_GATEWAY_TOKEN`을 전달한다. 값이 로그나 파일에 출력되지 않는지 확인한다.
+
+## Gateway 종료와 port 재사용
+
+증상: 앱을 닫은 직후 같은 ephemeral port를 다시 열 수 없거나 진행 요청이 남는다. 원인은 HTTP stream, request cancellation, listener, sidecar 종료가 서로 다른 lifecycle로 처리되는 것이다. 대응: 새 요청 차단 → 진행 요청 취소 → stream 종료 → listener 종료 → sidecar 종료 순서를 지키고 최대 5초 안에 port를 재bind하는 테스트를 실행한다.

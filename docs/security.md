@@ -57,3 +57,9 @@ Access Token은 만료 120초 전부터 Refresh 대상이며, 요청 중 401이 
 ## 구현 상태
 
 현재 코드에는 `AUTH_REQUIRED` 설정, JWT login route, 사용자 CRUD, 기본 local user 생성이 남아 있다. 이는 현재 템플릿 코드 사실이며 최종 제품 정책의 구현이 아니다. ChatGPT OAuth, Windows Credential Manager 저장·Token Refresh·명시적 Provider 선택, Codex Gateway와 Tauri Channel, Provider metadata·audit event API는 Spike/기반 구현 범위로 존재한다. 앱 재시작 복원은 `https://chatgpt.com/backend-api/models` Probe 성공 뒤에만 connected로 전환하며, Probe 401 또는 손상·읽기 불가 Credential은 삭제를 시도한다. 삭제 확인 실패는 `credential_delete_failed`로 유지해 숨기지 않는다. Python Agent, Google ADK Custom LLM Adapter, 최종 Learning domain은 아직 구현되어 있지 않으므로 현재 기능처럼 호출하거나 완료로 취급하지 않는다.
+
+## Local Model Gateway 인증
+
+Gateway는 앱 실행마다 별도의 임의 Bearer Token과 ephemeral port를 생성하고 `127.0.0.1`에만 bind한다. `/health`, `/v1/responses`, cancel 모두 같은 Token을 요구하며 누락·불일치는 `401`이다. 비교는 길이 차이도 일정한 비교 경로를 거치며 Token 자체는 로그·오류 응답·SQLite·Frontend에 남기지 않는다. `/health`는 Gateway process와 인증 경로만 검사하고 Provider 연결을 호출하지 않는다.
+
+Gateway Token은 Rust 메모리와 sidecar 실행 환경 경계에서만 존재한다. Python Test Client는 이를 환경변수에서 읽어 HTTP Header에 넣지만 저장·출력하지 않는다. Provider Credential과 Provider 전용 Header는 Rust Adapter 내부에만 있으며 선택된 Provider가 실패해도 다른 Provider를 시도하지 않는다. Prompt·응답 전문과 내부 Rust 오류 전문은 Gateway 응답·SSE error·로그에 기록하지 않는다.
