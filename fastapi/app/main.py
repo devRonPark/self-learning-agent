@@ -1,7 +1,10 @@
 import asyncio
+import json
+import secrets
+import sys
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.main import api_router
@@ -38,6 +41,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Set only while the process-owned entry point is serving. The shutdown route
+# uses this in-memory handle and never persists or exposes it.
+_server = None
+
 # CORS middleware for local development
 # In production Tauri app, requests come from tauri://localhost
 app.add_middleware(
@@ -70,19 +77,48 @@ def health_check():
     return {"status": "healthy"}
 
 
+@app.post("/internal/shutdown", status_code=status.HTTP_204_NO_CONTENT, include_in_schema=False)
+async def shutdown(
+    x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
+) -> Response:
+    """Request graceful shutdown from the Tauri-owned process only."""
+    if not x_internal_token or not secrets.compare_digest(
+        x_internal_token, settings.INTERNAL_AUTH_TOKEN
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if _server is not None:
+        _server.should_exit = True
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 app.include_router(api_router, prefix=settings.API_V1_STR)
 
 
 if __name__ == "__main__":
-    # Run uvicorn when executed directly (for PyInstaller binary)
+    # Run both development and frozen builds through the same process-owned
+    # entry point. Uvicorn's default CLI cannot reliably expose the OS-picked
+    # port, so bind the socket here and emit the machine-readable message once.
     import uvicorn
 
     # Frozen sidecars must finish schema preparation before Uvicorn binds.
     if getattr(__import__("sys"), "frozen", False):
         prestart()
-    uvicorn.run(
-        app,  # Pass app object directly, not string, for PyInstaller compatibility
-        host=settings.HOST,
-        port=settings.PORT,
-        log_level="info",
+
+    config = uvicorn.Config(app, host=settings.HOST, port=settings.PORT, log_level="info")
+    server = uvicorn.Server(config)
+    _server = server
+    sock = config.bind_socket()
+    address = sock.getsockname()
+    sys.stdout.write(
+        json.dumps(
+            {"event": "bound", "host": address[0], "port": address[1]},
+            separators=(",", ":"),
+        )
+        + "\n"
     )
+    sys.stdout.flush()
+    server.run(sockets=[sock])
