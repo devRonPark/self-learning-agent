@@ -52,7 +52,7 @@ impl Settings {
     }
 
     pub fn health_check_timeout(&self) -> Duration {
-        Duration::from_secs(self.health_check_timeout_secs)
+        Duration::from_secs(self.health_check_timeout_secs.min(30))
     }
 
     pub fn health_check_interval(&self) -> Duration {

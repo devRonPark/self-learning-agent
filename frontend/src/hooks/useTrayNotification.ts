@@ -1,4 +1,5 @@
 import { useMutation } from "@tanstack/react-query"
+import { OpenAPI } from "../client/core/OpenAPI"
 import useCustomToast from "./useCustomToast"
 
 interface WindowStateRequest {
@@ -13,7 +14,7 @@ interface WindowStateResponse {
 const toggleWindowState = async (
   action: WindowStateRequest["action"] = "toggle",
 ): Promise<WindowStateResponse> => {
-  const response = await fetch("/api/v1/window", {
+  const response = await fetch(`${OpenAPI.BASE}/api/v1/window`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
