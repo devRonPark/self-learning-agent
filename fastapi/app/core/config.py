@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     # Auth settings (opt-in, disabled by default for desktop)
     AUTH_REQUIRED: bool = False
     SECRET_KEY: str = secrets.token_urlsafe(32)
+    # Tauri injects this per app execution. The fallback is intentionally
+    # process-local and is never persisted or returned by the API.
+    INTERNAL_AUTH_TOKEN: str = secrets.token_urlsafe(48)
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
 
     # Database settings (SQLite)

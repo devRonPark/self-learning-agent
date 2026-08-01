@@ -1,11 +1,14 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.main import api_router
 from app.core.config import settings
 from app.core.logging import setup_logging
 from app.prestart import main as prestart
+from app.retention import purge_expired_audit_events_best_effort
 
 # Setup loguru logging (intercepts standard logging)
 setup_logging()
@@ -16,8 +19,17 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     """Application lifespan handler - runs on startup and shutdown."""
     # Startup: Run migrations and initialize data
     prestart()
+    purge_expired_audit_events_best_effort()
+    retention_task = asyncio.create_task(_retention_loop())
     yield
-    # Shutdown: Nothing to clean up for now
+    retention_task.cancel()
+    await asyncio.gather(retention_task, return_exceptions=True)
+
+
+async def _retention_loop() -> None:
+    while True:
+        await asyncio.sleep(24 * 60 * 60)
+        await asyncio.to_thread(purge_expired_audit_events_best_effort)
 
 
 app = FastAPI(
@@ -58,9 +70,6 @@ def health_check():
     return {"status": "healthy"}
 
 
-# Include API routes
-from app.api.main import api_router
-
 app.include_router(api_router, prefix=settings.API_V1_STR)
 
 
@@ -68,6 +77,9 @@ if __name__ == "__main__":
     # Run uvicorn when executed directly (for PyInstaller binary)
     import uvicorn
 
+    # Frozen sidecars must finish schema preparation before Uvicorn binds.
+    if getattr(__import__("sys"), "frozen", False):
+        prestart()
     uvicorn.run(
         app,  # Pass app object directly, not string, for PyInstaller compatibility
         host=settings.HOST,

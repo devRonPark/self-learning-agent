@@ -3,7 +3,7 @@ from collections.abc import Generator
 
 from loguru import logger
 from sqlalchemy import event
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, create_engine, select
 
 from app.core.config import settings
 

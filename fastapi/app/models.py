@@ -1,13 +1,13 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-from pydantic import EmailStr
-from sqlalchemy import DateTime
+from pydantic import ConfigDict, EmailStr
+from sqlalchemy import DateTime, UniqueConstraint
 from sqlmodel import Field, Relationship, SQLModel
 
 
 def get_datetime_utc() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 # ============================================================================
@@ -106,6 +106,96 @@ class ItemPublic(ItemBase):
 class ItemsPublic(SQLModel):
     data: list[ItemPublic]
     count: int
+
+
+# ============================================================================
+# Provider metadata and audit models
+# ============================================================================
+
+
+class ModelProviderAccountBase(SQLModel):
+    provider_type: str = Field(min_length=1, max_length=64)
+    account_id: str | None = Field(default=None, max_length=255)
+    display_name: str | None = Field(default=None, max_length=255)
+    connection_status: str = Field(default="disconnected", max_length=32)
+    expires_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+    last_verified_at: datetime | None = Field(
+        default=None, sa_type=DateTime(timezone=True)
+    )
+    last_error_code: str | None = Field(default=None, max_length=128)
+    last_error_at: datetime | None = Field(
+        default=None, sa_type=DateTime(timezone=True)
+    )
+
+
+class ModelProviderAccount(ModelProviderAccountBase, table=True):
+    __tablename__ = "provider_accounts"
+    __table_args__ = (UniqueConstraint("provider_type", name="uq_provider_accounts_type"),)
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    created_at: datetime = Field(
+        default_factory=get_datetime_utc, sa_type=DateTime(timezone=True)
+    )
+    updated_at: datetime = Field(
+        default_factory=get_datetime_utc, sa_type=DateTime(timezone=True)
+    )
+
+
+class ModelProviderAccountUpdate(SQLModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str | None = Field(default=None, max_length=255)
+    display_name: str | None = Field(default=None, max_length=255)
+    connection_status: str = Field(default="disconnected", max_length=32)
+    expires_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+    last_verified_at: datetime | None = Field(
+        default=None, sa_type=DateTime(timezone=True)
+    )
+    last_error_code: str | None = Field(default=None, max_length=128)
+    last_error_at: datetime | None = Field(
+        default=None, sa_type=DateTime(timezone=True)
+    )
+
+
+class ModelProviderAccountPublic(ModelProviderAccountBase):
+    id: uuid.UUID
+    created_at: datetime
+    updated_at: datetime
+
+
+class AuditEventBase(SQLModel):
+    event_id: str = Field(min_length=1, max_length=255)
+    request_id: str | None = Field(default=None, max_length=255)
+    sequence: int | None = Field(default=None, ge=0)
+    event_type: str = Field(min_length=1, max_length=128)
+    provider_type: str | None = Field(default=None, max_length=64)
+    account_id: str | None = Field(default=None, max_length=255)
+    status: str | None = Field(default=None, max_length=64)
+    error_code: str | None = Field(default=None, max_length=128)
+    occurred_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+
+
+class AuditEvent(AuditEventBase, table=True):
+    __tablename__ = "audit_events"
+    __table_args__ = (
+        UniqueConstraint("event_id", name="uq_audit_events_event_id"),
+        UniqueConstraint(
+            "request_id", "sequence", name="uq_audit_events_request_sequence"
+        ),
+    )
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    created_at: datetime = Field(
+        default_factory=get_datetime_utc, sa_type=DateTime(timezone=True)
+    )
+
+
+class AuditEventCreate(AuditEventBase):
+    model_config = ConfigDict(extra="forbid")
+
+
+class AuditEventPublic(AuditEventBase):
+    id: uuid.UUID
+    created_at: datetime
 
 
 # ============================================================================

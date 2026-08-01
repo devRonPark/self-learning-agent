@@ -19,37 +19,30 @@ def is_frozen() -> bool:
 
 
 def run_migrations() -> None:
-    """Run alembic migrations to head, or create tables from models."""
+    """Run Alembic migrations to head in both development and frozen builds."""
     # Ensure data directory exists
     settings.DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    if is_frozen():
-        # Production build: create tables directly from SQLModel models
-        logger.info("Production build: creating database schema from models...")
-        from sqlmodel import SQLModel
-
-        from app.core.db import engine
-        from app.models import User
-
-        SQLModel.metadata.create_all(engine)
-        logger.info("Database schema created")
-        return
-
-    logger.info("Running database migrations...")
+    logger.info("Running database migrations{}...", " (frozen)" if is_frozen() else "")
 
     # Find alembic.ini relative to this file
     # app/prestart.py -> app/ -> fastapi/ -> alembic.ini
     app_dir = Path(__file__).parent
     fastapi_dir = app_dir.parent
-    alembic_ini = fastapi_dir / "alembic.ini"
+    candidates = [
+        (fastapi_dir / "alembic.ini", app_dir / "alembic"),
+        (Path(getattr(sys, "_MEIPASS", "")) / "alembic.ini", Path(getattr(sys, "_MEIPASS", "")) / "alembic"),
+    ]
+    alembic_ini, script_location = next(
+        ((ini, scripts) for ini, scripts in candidates if ini.exists() and scripts.exists()),
+        candidates[0],
+    )
 
     if not alembic_ini.exists():
-        logger.warning(f"alembic.ini not found at {alembic_ini}, skipping migrations")
-        return
+        raise RuntimeError(f"alembic.ini not found at {alembic_ini}")
 
     alembic_cfg = Config(str(alembic_ini))
-    # Override script_location to be absolute path
-    alembic_cfg.set_main_option("script_location", str(app_dir / "alembic"))
+    alembic_cfg.set_main_option("script_location", str(script_location))
 
     command.upgrade(alembic_cfg, "head")
     logger.info("Migrations complete")

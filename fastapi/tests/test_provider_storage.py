@@ -1,0 +1,91 @@
+import os
+from datetime import UTC, datetime, timedelta
+
+os.environ.setdefault("INTERNAL_AUTH_TOKEN", "test-internal-token-" + "x" * 32)
+
+from fastapi.testclient import TestClient
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine, select
+
+from app.api.deps import get_db
+from app.core.config import settings
+from app.main import app
+from app.models import AuditEvent
+from app.retention import purge_expired_audit_events
+
+engine = create_engine(
+    "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+)
+SQLModel.metadata.create_all(engine)
+
+
+def override_db():
+    with Session(engine) as session:
+        yield session
+
+
+def test_provider_api_auth_and_idempotent_upsert(monkeypatch):
+    monkeypatch.setattr("app.main.prestart", lambda: None)
+    monkeypatch.setattr("app.main.purge_expired_audit_events_best_effort", lambda: None)
+    app.dependency_overrides[get_db] = override_db
+    try:
+        with TestClient(app) as client:
+            assert client.get("/api/v1/provider-accounts/chatgpt").status_code == 401
+            headers = {"X-Internal-Auth": settings.INTERNAL_AUTH_TOKEN}
+            body = {
+                "account_id": "acct-1",
+                "display_name": "ChatGPT",
+                "connection_status": "connected",
+            }
+            first = client.put("/api/v1/provider-accounts/chatgpt", json=body, headers=headers)
+            second = client.put("/api/v1/provider-accounts/chatgpt", json=body, headers=headers)
+            assert first.status_code == second.status_code == 200
+            assert first.json()["id"] == second.json()["id"]
+            assert "credential" not in first.json()
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_audit_idempotency_and_sensitive_fields(monkeypatch):
+    monkeypatch.setattr("app.main.prestart", lambda: None)
+    monkeypatch.setattr("app.main.purge_expired_audit_events_best_effort", lambda: None)
+    app.dependency_overrides[get_db] = override_db
+    headers = {"X-Internal-Auth": settings.INTERNAL_AUTH_TOKEN}
+    event = {
+        "event_id": "event-1",
+        "request_id": "request-1",
+        "sequence": 0,
+        "event_type": "provider_verified",
+        "provider_type": "chatgpt",
+        "status": "success",
+    }
+    try:
+        with TestClient(app) as client:
+            first = client.post("/api/v1/audit-events", json=event, headers=headers)
+            replay = client.post("/api/v1/audit-events", json=event, headers=headers)
+            assert first.status_code == 201
+            assert replay.status_code == 201
+            assert replay.json()["id"] == first.json()["id"]
+            assert client.post(
+                "/api/v1/audit-events",
+                json={**event, "event_id": "event-2", "sequence": 1},
+                headers=headers,
+            ).status_code == 201
+            assert client.post(
+                "/api/v1/audit-events",
+                json={**event, "event_id": "event-3", "credential": "secret"},
+                headers=headers,
+            ).status_code == 422
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_audit_retention_is_separate_and_testable():
+    with Session(engine) as session:
+        old = AuditEvent(
+            event_id="old-event", event_type="test", created_at=datetime.now(UTC) - timedelta(days=31)
+        )
+        session.add(old)
+        session.commit()
+        assert purge_expired_audit_events(session, now=datetime.now(UTC)) == 1
+        assert session.exec(select(AuditEvent).where(AuditEvent.event_id == "old-event")).first() is None
