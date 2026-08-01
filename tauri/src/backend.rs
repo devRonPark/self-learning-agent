@@ -1,5 +1,8 @@
 use crate::config::SETTINGS;
-use crate::AppError;
+use crate::{
+    app_state::{MetadataStore, PersistentState, ProviderMetadata},
+    AppError,
+};
 use client::apis::{self, configuration::Configuration};
 use client::models;
 use rand::RngCore;
@@ -42,6 +45,76 @@ impl std::fmt::Debug for InternalToken {
 pub(crate) struct BackendClient {
     configuration: Configuration,
     token: Arc<InternalToken>,
+}
+
+/// Synchronous adapter used by the Rust-owned credential lifecycle. It keeps
+/// provider metadata on the sidecar boundary and never handles credentials.
+pub(crate) struct BackendMetadataStore {
+    client: BackendClient,
+}
+
+impl BackendMetadataStore {
+    pub(crate) fn new(client: BackendClient) -> Self {
+        Self { client }
+    }
+}
+
+impl MetadataStore for BackendMetadataStore {
+    fn get(&self, provider_type: &str) -> Result<Option<ProviderMetadata>, AppError> {
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|_| AppError::from_code("sidecar_unavailable"))?;
+        match runtime.block_on(self.client.get_provider_account(provider_type)) {
+            Ok(value) => Ok(Some(ProviderMetadata {
+                provider_type: value.provider_type,
+                account_id: value.account_id.flatten(),
+                connection_status: parse_persistent_state(value.connection_status.as_deref()),
+                expires_at_unix_seconds: None,
+                last_error_code: value.last_error_code.flatten(),
+            })),
+            Err(error) if error.code == "not_found" => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn put(&self, metadata: ProviderMetadata) -> Result<(), AppError> {
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|_| AppError::from_code("sidecar_unavailable"))?;
+        runtime
+            .block_on(
+                self.client.put_provider_account(
+                    &metadata.provider_type,
+                    models::ModelProviderAccountUpdate {
+                        account_id: Some(metadata.account_id),
+                        display_name: None,
+                        connection_status: Some(
+                            match metadata.connection_status {
+                                PersistentState::Disconnected => "disconnected",
+                                PersistentState::Connected => "connected",
+                                PersistentState::TemporarilyUnavailable => {
+                                    "temporarily_unavailable"
+                                }
+                                PersistentState::ReauthRequired => "reauth_required",
+                            }
+                            .to_string(),
+                        ),
+                        expires_at: None,
+                        last_verified_at: None,
+                        last_error_code: Some(metadata.last_error_code),
+                        last_error_at: None,
+                    },
+                ),
+            )
+            .map(|_| ())
+    }
+}
+
+fn parse_persistent_state(value: Option<&str>) -> PersistentState {
+    match value {
+        Some("connected") => PersistentState::Connected,
+        Some("temporarily_unavailable") => PersistentState::TemporarilyUnavailable,
+        Some("reauth_required") => PersistentState::ReauthRequired,
+        _ => PersistentState::Disconnected,
+    }
 }
 
 impl BackendClient {

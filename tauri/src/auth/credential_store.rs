@@ -6,6 +6,8 @@ use std::sync::atomic::{compiler_fence, Ordering};
 pub enum CredentialSlot {
     A,
     B,
+    Pending,
+    Backup,
 }
 
 impl CredentialSlot {
@@ -13,6 +15,8 @@ impl CredentialSlot {
         match self {
             CredentialSlot::A => "SelfLearningAgent/ChatGPT/Codex/a",
             CredentialSlot::B => "SelfLearningAgent/ChatGPT/Codex/b",
+            CredentialSlot::Pending => "SelfLearningAgent/ChatGPT/Codex/pending",
+            CredentialSlot::Backup => "SelfLearningAgent/ChatGPT/Codex/backup",
         }
     }
 
@@ -21,6 +25,8 @@ impl CredentialSlot {
         match self {
             CredentialSlot::A => "a",
             CredentialSlot::B => "b",
+            CredentialSlot::Pending => "pending",
+            CredentialSlot::Backup => "backup",
         }
     }
 }
@@ -28,6 +34,8 @@ impl CredentialSlot {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialRecord {
+    #[serde(default = "default_provider_type")]
+    pub provider_type: String,
     pub generation: u64,
     pub access_token: String,
     pub refresh_token: String,
@@ -44,6 +52,27 @@ impl CredentialRecord {
         expires_at_unix_seconds: i64,
     ) -> Result<Self, CredentialStoreError> {
         let record = Self {
+            provider_type: default_provider_type(),
+            generation,
+            access_token,
+            refresh_token,
+            account_id,
+            expires_at_unix_seconds,
+        };
+        record.validate()?;
+        Ok(record)
+    }
+
+    pub fn for_provider(
+        provider_type: String,
+        generation: u64,
+        access_token: String,
+        refresh_token: String,
+        account_id: String,
+        expires_at_unix_seconds: i64,
+    ) -> Result<Self, CredentialStoreError> {
+        let record = Self {
+            provider_type,
             generation,
             access_token,
             refresh_token,
@@ -71,7 +100,8 @@ impl CredentialRecord {
     }
 
     fn validate(&self) -> Result<(), CredentialStoreError> {
-        if self.generation == 0
+        if self.provider_type != "chatgpt"
+            || self.generation == 0
             || self.access_token.is_empty()
             || self.refresh_token.is_empty()
             || self.account_id.is_empty()
@@ -81,6 +111,10 @@ impl CredentialRecord {
         }
         Ok(())
     }
+}
+
+fn default_provider_type() -> String {
+    "chatgpt".to_string()
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -195,14 +229,24 @@ impl<B: CredentialBackend> CredentialStore<B> {
 
     pub fn logout(&self) -> Result<(), CredentialStoreError> {
         let mut delete_failed = false;
-        for slot in [CredentialSlot::A, CredentialSlot::B] {
+        for slot in [
+            CredentialSlot::A,
+            CredentialSlot::B,
+            CredentialSlot::Pending,
+            CredentialSlot::Backup,
+        ] {
             if self.backend.delete(slot).is_err() {
                 delete_failed = true;
             }
         }
 
         let mut credential_may_remain = delete_failed;
-        for slot in [CredentialSlot::A, CredentialSlot::B] {
+        for slot in [
+            CredentialSlot::A,
+            CredentialSlot::B,
+            CredentialSlot::Pending,
+            CredentialSlot::Backup,
+        ] {
             match self.backend.read(slot) {
                 Ok(None) => {}
                 Ok(Some(mut bytes)) => {
@@ -219,6 +263,101 @@ impl<B: CredentialBackend> CredentialStore<B> {
             });
         }
         Ok(())
+    }
+
+    pub fn pending(&self) -> Result<Option<CredentialRecord>, CredentialStoreError> {
+        self.read_slot(CredentialSlot::Pending)
+            .map(|value| value.map(|slot| slot.record))
+    }
+
+    pub fn backup(&self) -> Result<Option<CredentialRecord>, CredentialStoreError> {
+        self.read_slot(CredentialSlot::Backup)
+            .map(|value| value.map(|slot| slot.record))
+    }
+
+    pub fn write_slot(
+        &self,
+        slot: CredentialSlot,
+        record: &CredentialRecord,
+    ) -> Result<(), CredentialStoreError> {
+        let bytes = record.to_canonical_json_bytes()?;
+        self.backend.write(slot, &bytes)?;
+        let read_back = self
+            .backend
+            .read(slot)?
+            .ok_or(CredentialStoreError::WriteFailed)?;
+        if CredentialRecord::from_canonical_json_bytes(&read_back)? != *record {
+            let _ = self.backend.delete(slot);
+            return Err(CredentialStoreError::WriteFailed);
+        }
+        Ok(())
+    }
+
+    pub fn delete_slot(&self, slot: CredentialSlot) -> Result<(), CredentialStoreError> {
+        self.backend.delete(slot)
+    }
+
+    /// Stage a replacement without changing the active credential.
+    pub fn stage_pending(&self, record: &CredentialRecord) -> Result<(), CredentialStoreError> {
+        self.write_slot(CredentialSlot::Pending, record)
+    }
+
+    pub fn backup_active(&self) -> Result<Option<CredentialRecord>, CredentialStoreError> {
+        let active = self.current()?;
+        if let Some(record) = &active {
+            self.write_slot(CredentialSlot::Backup, record)?;
+        }
+        Ok(active)
+    }
+
+    pub fn activate_pending(&self) -> Result<CredentialRecord, CredentialStoreError> {
+        let pending = self.pending()?.ok_or(CredentialStoreError::Corrupt)?;
+        self.store(pending.clone())?;
+        Ok(pending)
+    }
+
+    pub fn rollback_replacement(&self) -> Result<(), CredentialStoreError> {
+        let Some(backup) = self.backup()? else {
+            self.backend.delete(CredentialSlot::A)?;
+            self.backend.delete(CredentialSlot::B)?;
+            self.backend.delete(CredentialSlot::Pending)?;
+            return Ok(());
+        };
+        self.backend.delete(CredentialSlot::A)?;
+        self.backend.delete(CredentialSlot::B)?;
+        self.write_slot(CredentialSlot::A, &backup)?;
+        self.backend.delete(CredentialSlot::Pending)?;
+        self.backend.delete(CredentialSlot::Backup)?;
+        Ok(())
+    }
+
+    pub fn finish_replacement(&self) -> Result<(), CredentialStoreError> {
+        self.backend.delete(CredentialSlot::Pending)?;
+        self.backend.delete(CredentialSlot::Backup)?;
+        Ok(())
+    }
+
+    /// Recover an interrupted replacement before any credential is used.
+    /// A matching metadata account means promotion completed; every other
+    /// case restores the backed-up active record.
+    pub fn recover_replacement(
+        &self,
+        metadata_account_id: Option<&str>,
+    ) -> Result<(), CredentialStoreError> {
+        let Some(backup) = self.backup()? else {
+            let _ = self.delete_slot(CredentialSlot::Pending);
+            return Ok(());
+        };
+        let active = self.current()?;
+        if active
+            .as_ref()
+            .and_then(|record| metadata_account_id.map(|id| id == record.account_id))
+            == Some(true)
+        {
+            return self.finish_replacement();
+        }
+        let _ = backup;
+        self.rollback_replacement()
     }
 
     fn load_slots(&self) -> Result<SlotRecords, CredentialStoreError> {
@@ -580,7 +719,7 @@ mod tests {
 
         assert_eq!(
             std::str::from_utf8(&json).expect("utf-8"),
-            r#"{"generation":7,"access_token":"access_secret","refresh_token":"refresh_secret","account_id":"acct_123","expires_at_unix_seconds":1800000000}"#
+            r#"{"provider_type":"chatgpt","generation":7,"access_token":"access_secret","refresh_token":"refresh_secret","account_id":"acct_123","expires_at_unix_seconds":1800000000}"#
         );
         assert!(!std::str::from_utf8(&json).unwrap().contains("id_token"));
         assert!(!std::str::from_utf8(&json)
@@ -838,5 +977,34 @@ mod tests {
                 "credential_store_corrupt"
             );
         }
+    }
+
+    #[test]
+    fn pending_backup_replacement_can_be_rolled_back_without_losing_active() {
+        let store = CredentialStore::new(FakeCredentialBackend::default());
+        store.store(record(1, "old_access", "old_refresh")).unwrap();
+        store
+            .stage_pending(&record(2, "new_access", "new_refresh"))
+            .unwrap();
+        store.backup_active().unwrap();
+        store.activate_pending().unwrap();
+        assert_eq!(store.current().unwrap().unwrap().generation, 2);
+        store.rollback_replacement().unwrap();
+        assert_eq!(store.current().unwrap().unwrap().generation, 1);
+        assert!(store.pending().unwrap().is_none());
+        assert!(store.backup().unwrap().is_none());
+    }
+
+    #[test]
+    fn provider_mismatch_is_rejected_even_when_record_is_well_formed() {
+        let record = CredentialRecord::for_provider(
+            "other".to_string(),
+            1,
+            "a".to_string(),
+            "r".to_string(),
+            "acct".to_string(),
+            1,
+        );
+        assert_eq!(record.unwrap_err().code(), "credential_store_corrupt");
     }
 }

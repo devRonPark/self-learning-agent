@@ -181,6 +181,9 @@ where
             }
             Err(error) => return Err(map_store_error(error)),
         };
+        if current.provider_type != "chatgpt" {
+            return Err(LifecycleError::new("reauth_required"));
+        }
 
         let refreshed = match self.refresh_with_observer(false, observer) {
             Ok(outcome) => outcome,
@@ -211,6 +214,54 @@ where
         observer: &dyn RefreshObserver,
     ) -> Result<RefreshOutcome, LifecycleError> {
         self.refresh_with_observer(true, Some(observer))
+    }
+
+    /// Replace an account using the non-transactional Credential Manager safely.
+    /// The caller owns metadata persistence and supplies the current operation generation.
+    pub fn replace_with_probe(
+        &self,
+        pending: CredentialRecord,
+        probe: &dyn AuthProbe,
+        generation: u64,
+        is_current: impl Fn() -> bool,
+    ) -> Result<RefreshOutcome, LifecycleError> {
+        self.store
+            .stage_pending(&pending)
+            .map_err(map_store_error)?;
+        let probe_result = probe.probe(&pending.access_token, &pending.account_id);
+        if !is_current() {
+            let _ = self
+                .store
+                .delete_slot(crate::auth::credential_store::CredentialSlot::Pending);
+            return Err(LifecycleError::new("oauth_cancelled"));
+        }
+        match probe_result {
+            Ok(()) => {}
+            Err(ProbeFailure::Transient) => {
+                let _ = self
+                    .store
+                    .delete_slot(crate::auth::credential_store::CredentialSlot::Pending);
+                return Err(LifecycleError::new("temporarily_unavailable"));
+            }
+            Err(ProbeFailure::Unauthorized) => {
+                let _ = self
+                    .store
+                    .delete_slot(crate::auth::credential_store::CredentialSlot::Pending);
+                return Err(LifecycleError::new("reauth_required"));
+            }
+        }
+        if !is_current() || generation == 0 {
+            let _ = self
+                .store
+                .delete_slot(crate::auth::credential_store::CredentialSlot::Pending);
+            return Err(LifecycleError::new("oauth_cancelled"));
+        }
+        self.store.backup_active().map_err(map_store_error)?;
+        if let Err(error) = self.store.activate_pending() {
+            let _ = self.store.rollback_replacement();
+            return Err(map_store_error(error));
+        }
+        Ok(outcome(pending, true))
     }
 
     fn refresh_with_observer(
@@ -295,7 +346,8 @@ where
 
     fn current_or_reauth(&self) -> Result<CredentialRecord, LifecycleError> {
         match self.store.current() {
-            Ok(Some(record)) => Ok(record),
+            Ok(Some(record)) if record.provider_type == "chatgpt" => Ok(record),
+            Ok(Some(_)) => Err(LifecycleError::new("reauth_required")),
             Ok(None) => Err(LifecycleError::new("reauth_required")),
             Err(CredentialStoreError::Corrupt | CredentialStoreError::ReadFailed) => {
                 self.delete_for_reauth()

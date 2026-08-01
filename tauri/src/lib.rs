@@ -27,7 +27,10 @@ use socket_server::remove_socket_path;
 
 #[cfg(not(debug_assertions))]
 use backend::sidecar_environment;
-use backend::{AuditEventRequest, BackendClient, InternalToken, ProviderAccountUpdateRequest};
+use backend::{
+    AuditEventRequest, BackendClient, BackendMetadataStore, InternalToken,
+    ProviderAccountUpdateRequest,
+};
 use config::{Settings, SETTINGS};
 use socket_server::{start_socket_server, stop_socket_server, SocketServerState};
 
@@ -390,19 +393,23 @@ pub fn run() {
             child: Mutex::new(None),
             internal_token: Arc::clone(&internal_token),
         })
-        .manage(BackendClient::new(internal_token))
+        .manage(BackendClient::new(Arc::clone(&internal_token)))
         .manage({
             #[cfg(debug_assertions)]
             {
                 if std::env::var("SELF_LEARNING_E2E").as_deref() == Ok("1") {
                     AppState::e2e_mock()
                 } else {
-                    AppState::production()
+                    AppState::production_with_metadata(Arc::new(BackendMetadataStore::new(
+                        BackendClient::new(Arc::clone(&internal_token)),
+                    )))
                 }
             }
             #[cfg(not(debug_assertions))]
             {
-                AppState::production()
+                AppState::production_with_metadata(Arc::new(BackendMetadataStore::new(
+                    BackendClient::new(Arc::clone(&internal_token)),
+                )))
             }
         })
         .manage(SocketServerState::default())
