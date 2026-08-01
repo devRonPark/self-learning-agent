@@ -1,0 +1,281 @@
+use crate::config::SETTINGS;
+use crate::AppError;
+use client::apis::{self, configuration::Configuration};
+use client::models;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+const INTERNAL_TOKEN_BYTES: usize = 48;
+
+/// Execution-scoped secret used only for Tauri -> FastAPI IPC.
+/// It is deliberately not serializable or printable.
+pub(crate) struct InternalToken(String);
+
+impl InternalToken {
+    pub(crate) fn generate() -> Self {
+        let mut bytes = [0u8; INTERNAL_TOKEN_BYTES];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        let value =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes);
+        Self(value)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for InternalToken {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl std::fmt::Debug for InternalToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("InternalToken([redacted])")
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct BackendClient {
+    configuration: Configuration,
+    token: Arc<InternalToken>,
+}
+
+impl BackendClient {
+    pub(crate) fn new(token: Arc<InternalToken>) -> Self {
+        Self::with_base_path(token, SETTINGS.backend_url())
+    }
+
+    fn with_base_path(token: Arc<InternalToken>, base_path: String) -> Self {
+        let mut configuration = Configuration::new();
+        configuration.base_path = base_path;
+        Self {
+            configuration,
+            token,
+        }
+    }
+
+    pub(crate) async fn get_provider_account(
+        &self,
+        provider_type: &str,
+    ) -> Result<models::ModelProviderAccountPublic, AppError> {
+        apis::provider_accounts_api::get_provider_account_api_v1_provider_accounts_provider_type_get(
+            &self.configuration,
+            provider_type,
+            None,
+            Some(self.token.as_str()),
+            None,
+            Some("provider-accounts:read"),
+        )
+        .await
+        .map_err(map_client_error)
+    }
+
+    pub(crate) async fn put_provider_account(
+        &self,
+        provider_type: &str,
+        update: models::ModelProviderAccountUpdate,
+    ) -> Result<models::ModelProviderAccountPublic, AppError> {
+        apis::provider_accounts_api::put_provider_account_api_v1_provider_accounts_provider_type_put(
+            &self.configuration,
+            provider_type,
+            update,
+            None,
+            Some(self.token.as_str()),
+            None,
+            Some("provider-accounts:write"),
+        )
+        .await
+        .map_err(map_client_error)
+    }
+
+    pub(crate) async fn create_audit_event(
+        &self,
+        event: models::AuditEventCreate,
+    ) -> Result<models::AuditEventPublic, AppError> {
+        apis::audit_events_api::create_audit_event_api_v1_audit_events_post(
+            &self.configuration,
+            event,
+            None,
+            Some(self.token.as_str()),
+            None,
+            Some("audit-events:write"),
+        )
+        .await
+        .map_err(map_client_error)
+    }
+}
+
+fn map_client_error<T>(error: apis::Error<T>) -> AppError {
+    match error {
+        apis::Error::ResponseError(response) if response.status.as_u16() == 401 => {
+            AppError::from_code("backend_unauthorized")
+        }
+        apis::Error::ResponseError(response) if response.status.as_u16() == 403 => {
+            AppError::from_code("backend_forbidden")
+        }
+        apis::Error::ResponseError(response) if response.status.as_u16() == 404 => {
+            AppError::from_code("not_found")
+        }
+        _ => AppError::from_code("sidecar_unavailable"),
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ProviderAccountUpdateRequest {
+    pub account_id: Option<Option<String>>,
+    pub display_name: Option<Option<String>>,
+    pub connection_status: Option<String>,
+    pub expires_at: Option<Option<String>>,
+    pub last_verified_at: Option<Option<String>>,
+    pub last_error_code: Option<Option<String>>,
+    pub last_error_at: Option<Option<String>>,
+}
+
+impl From<ProviderAccountUpdateRequest> for models::ModelProviderAccountUpdate {
+    fn from(value: ProviderAccountUpdateRequest) -> Self {
+        Self {
+            account_id: value.account_id,
+            display_name: value.display_name,
+            connection_status: value.connection_status,
+            expires_at: value.expires_at,
+            last_verified_at: value.last_verified_at,
+            last_error_code: value.last_error_code,
+            last_error_at: value.last_error_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct AuditEventRequest {
+    pub event_id: String,
+    pub request_id: Option<Option<String>>,
+    pub sequence: Option<Option<i32>>,
+    pub event_type: String,
+    pub provider_type: Option<Option<String>>,
+    pub account_id: Option<Option<String>>,
+    pub status: Option<Option<String>>,
+    pub error_code: Option<Option<String>>,
+    pub occurred_at: Option<Option<String>>,
+}
+
+impl From<AuditEventRequest> for models::AuditEventCreate {
+    fn from(value: AuditEventRequest) -> Self {
+        Self {
+            event_id: value.event_id,
+            request_id: value.request_id,
+            sequence: value.sequence,
+            event_type: value.event_type,
+            provider_type: value.provider_type,
+            account_id: value.account_id,
+            status: value.status,
+            error_code: value.error_code,
+            occurred_at: value.occurred_at,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SidecarEnvironment {
+    pub data_dir: String,
+    pub host: String,
+    pub port: String,
+}
+
+#[allow(dead_code)]
+pub(crate) fn sidecar_environment(
+    data_dir: &std::path::Path,
+    token: &InternalToken,
+) -> std::collections::HashMap<String, String> {
+    let mut env = std::collections::HashMap::new();
+    env.insert("DATA_DIR".into(), data_dir.to_string_lossy().to_string());
+    env.insert("HOST".into(), SETTINGS.host.clone());
+    env.insert("PORT".into(), SETTINGS.port.to_string());
+    env.insert("INTERNAL_AUTH_TOKEN".into(), token.as_str().to_owned());
+    env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::Request, routing::any, Json, Router};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    #[test]
+    fn token_is_long_random_and_debug_redacted() {
+        let first = InternalToken::generate();
+        let second = InternalToken::generate();
+        assert!(first.as_str().len() >= 64);
+        assert_ne!(first.as_str(), second.as_str());
+        assert!(!format!("{first:?}").contains(first.as_str()));
+    }
+
+    #[test]
+    fn sidecar_environment_contains_execution_token_without_public_exposure() {
+        let token = InternalToken::generate();
+        let env = sidecar_environment(std::path::Path::new("C:\\data"), &token);
+        assert_eq!(
+            env.get("INTERNAL_AUTH_TOKEN"),
+            Some(&token.as_str().to_owned())
+        );
+        let public = serde_json::to_string(&SidecarEnvironment {
+            data_dir: env["DATA_DIR"].clone(),
+            host: env["HOST"].clone(),
+            port: env["PORT"].clone(),
+        })
+        .unwrap();
+        assert!(!public.contains(token.as_str()));
+    }
+
+    #[tokio::test]
+    async fn provider_request_sends_separate_internal_token_and_capability_headers() {
+        let received = Arc::new(Mutex::new(None::<(String, String)>));
+        let received_for_handler = Arc::clone(&received);
+        let app = Router::new().fallback(any(move |request: Request<axum::body::Body>| {
+            let received = Arc::clone(&received_for_handler);
+            async move {
+                let token = request
+                    .headers()
+                    .get("x-internal-token")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let capability = request
+                    .headers()
+                    .get("x-internal-capability")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                *received.lock().unwrap() = Some((token, capability));
+                Json(json!({
+                    "provider_type": "chatgpt",
+                    "connection_status": "connected",
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let token = Arc::new(InternalToken::generate());
+        let client = BackendClient::with_base_path(token.clone(), format!("http://{address}"));
+        client.get_provider_account("chatgpt").await.unwrap();
+        server.abort();
+
+        let headers = received.lock().unwrap().clone().unwrap();
+        assert_eq!(headers.0, token.as_str());
+        assert_eq!(headers.1, "provider-accounts:read");
+    }
+}

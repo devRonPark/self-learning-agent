@@ -1,5 +1,6 @@
 pub mod app_state;
 pub mod auth;
+mod backend;
 pub mod gateway;
 
 #[cfg(test)]
@@ -24,6 +25,9 @@ use tauri_plugin_shell::ShellExt;
 #[cfg(not(debug_assertions))]
 use socket_server::remove_socket_path;
 
+#[cfg(not(debug_assertions))]
+use backend::sidecar_environment;
+use backend::{AuditEventRequest, BackendClient, InternalToken, ProviderAccountUpdateRequest};
 use config::{Settings, SETTINGS};
 use socket_server::{start_socket_server, stop_socket_server, SocketServerState};
 
@@ -36,6 +40,8 @@ use gateway::GatewayEnvelope;
 struct SidecarState {
     #[allow(dead_code)] // Only used in non-debug builds
     child: Mutex<Option<tauri_plugin_shell::process::CommandChild>>,
+    #[allow(dead_code)]
+    internal_token: Arc<InternalToken>,
 }
 
 unsafe impl Send for SidecarState {}
@@ -125,10 +131,9 @@ fn start_backend(app: &tauri::AppHandle) -> Result<(), String> {
             log::info!("Starting FastAPI sidecar with DATA_DIR={:?}", data_dir);
 
             // Set environment variables for the sidecar
-            let mut env: HashMap<String, String> = HashMap::new();
-            env.insert("DATA_DIR".into(), data_dir.to_string_lossy().to_string());
-            env.insert("HOST".into(), SETTINGS.host.clone());
-            env.insert("PORT".into(), SETTINGS.port.to_string());
+            let state = app.state::<SidecarState>();
+            let env: HashMap<String, String> =
+                sidecar_environment(&data_dir, &state.internal_token);
 
             // Spawn the sidecar
             let (_rx, child) = app
@@ -318,6 +323,33 @@ fn cancel_codex_prompt(request_id: String, state: State<'_, AppState>) -> Result
     state.cancel_prompt(&request_id)
 }
 
+#[tauri::command]
+async fn get_provider_account(
+    provider_type: String,
+    client: State<'_, BackendClient>,
+) -> Result<client::models::ModelProviderAccountPublic, AppError> {
+    client.get_provider_account(&provider_type).await
+}
+
+#[tauri::command]
+async fn update_provider_account(
+    provider_type: String,
+    update: ProviderAccountUpdateRequest,
+    client: State<'_, BackendClient>,
+) -> Result<client::models::ModelProviderAccountPublic, AppError> {
+    client
+        .put_provider_account(&provider_type, update.into())
+        .await
+}
+
+#[tauri::command]
+async fn create_audit_event(
+    event: AuditEventRequest,
+    client: State<'_, BackendClient>,
+) -> Result<client::models::AuditEventPublic, AppError> {
+    client.create_audit_event(event.into()).await
+}
+
 fn map_auth_error(code: AuthErrorCode) -> AppError {
     let code = match code {
         AuthErrorCode::CallbackPortInUse => "callback_port_in_use",
@@ -350,12 +382,15 @@ fn create_system_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>>
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let internal_token = Arc::new(InternalToken::generate());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .manage(SidecarState {
             child: Mutex::new(None),
+            internal_token: Arc::clone(&internal_token),
         })
+        .manage(BackendClient::new(internal_token))
         .manage({
             #[cfg(debug_assertions)]
             {
@@ -425,7 +460,10 @@ pub fn run() {
             get_auth_status,
             logout,
             start_codex_prompt,
-            cancel_codex_prompt
+            cancel_codex_prompt,
+            get_provider_account,
+            update_provider_account,
+            create_audit_event
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

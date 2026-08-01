@@ -90,6 +90,8 @@ impl AppError {
             "oauth_browser_failed" => "The ChatGPT sign-in page could not be opened.",
             "token_exchange_failed" => "ChatGPT sign-in could not be completed.",
             "sidecar_unavailable" => "The local learning service is unavailable.",
+            "backend_unauthorized" => "The local learning service rejected this app session.",
+            "backend_forbidden" => "The local learning service denied this capability.",
             "socket_server_failed" => "Local window control is unavailable.",
             _ => "The ChatGPT operation failed.",
         };
