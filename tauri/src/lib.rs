@@ -9,23 +9,22 @@ mod app_state_tests;
 mod config;
 mod socket_server;
 
-use std::sync::{Arc, Mutex};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Condvar, Mutex,
+};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
-#[cfg(not(debug_assertions))]
-use std::collections::HashMap;
-#[cfg(not(debug_assertions))]
+use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
 
-#[cfg(not(debug_assertions))]
-use socket_server::remove_socket_path;
-
-#[cfg(not(debug_assertions))]
 use backend::sidecar_environment;
 use backend::{
     AuditEventRequest, BackendAuditSink, BackendClient, BackendMetadataStore, InternalToken,
@@ -41,46 +40,440 @@ use gateway::{GatewayEnvelope, GatewayHttpState};
 
 // Global state to hold the sidecar process handle
 struct SidecarState {
-    #[allow(dead_code)] // Only used in non-debug builds
     child: Mutex<Option<tauri_plugin_shell::process::CommandChild>>,
-    #[allow(dead_code)]
+    pid: Mutex<Option<u32>>,
     internal_token: Arc<InternalToken>,
+    status: Mutex<SidecarStatusPayload>,
+    stopping: AtomicBool,
+    terminated: (Mutex<bool>, Condvar),
+    _instance_guard: SingleInstanceGuard,
+}
+
+#[cfg(windows)]
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(not(windows))]
+struct SingleInstanceGuard;
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+fn acquire_instance_guard() -> Result<SingleInstanceGuard, String> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = "Local\\SelfLearningAgent"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) }
+            .map_err(|_| "sidecar_duplicate_instance".to_string())?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+            return Err("sidecar_duplicate_instance".into());
+        }
+        return Ok(SingleInstanceGuard(handle));
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(SingleInstanceGuard)
+    }
+}
+
+#[cfg(windows)]
+fn show_duplicate_instance_error() {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            w!("sidecar_duplicate_instance: Self Learning Agent is already running."),
+            w!("Self Learning Agent"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_duplicate_instance_error() {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct SidecarStatusPayload {
+    status: String,
+    api_base_url: Option<String>,
+    error_code: Option<String>,
+    message: String,
+}
+
+impl SidecarStatusPayload {
+    fn starting() -> Self {
+        Self {
+            status: "starting".into(),
+            api_base_url: None,
+            error_code: None,
+            message: "Starting local backend".into(),
+        }
+    }
+
+    fn ready(api_base_url: String) -> Self {
+        Self {
+            status: "ready".into(),
+            api_base_url: Some(api_base_url),
+            error_code: None,
+            message: "Local backend ready".into(),
+        }
+    }
+
+    fn failed(error_code: &str, message: &str) -> Self {
+        Self {
+            status: "failed".into(),
+            api_base_url: None,
+            error_code: Some(error_code.into()),
+            message: message.into(),
+        }
+    }
+
+    fn stopped() -> Self {
+        Self {
+            status: "stopped".into(),
+            api_base_url: None,
+            error_code: None,
+            message: "Local backend stopped".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SidecarFailure {
+    code: &'static str,
+    message: &'static str,
+}
+
+impl SidecarFailure {
+    const fn new(code: &'static str, message: &'static str) -> Self {
+        Self { code, message }
+    }
+}
+
+impl std::fmt::Display for SidecarFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct BoundAnnouncement {
+    event: String,
+    host: String,
+    port: u16,
+}
+
+impl BoundAnnouncement {
+    fn api_base_url(&self) -> String {
+        format!("http://{}:{}", self.host, self.port)
+    }
+}
+
+enum SidecarProcessEvent {
+    Stdout(Vec<u8>),
+    Error,
+    Terminated,
+}
+
+enum HealthProbe {
+    Ready,
+    Retry,
+    Rejected,
 }
 
 unsafe impl Send for SidecarState {}
 unsafe impl Sync for SidecarState {}
 
-/// Wait for the backend to be ready by polling the health endpoint.
-/// Returns Ok(()) when backend is ready, Err after timeout.
-fn wait_for_backend() -> Result<(), String> {
-    let backend_url = SETTINGS.backend_url();
-    let health_endpoint = SETTINGS.health_endpoint();
-    let timeout = SETTINGS.health_check_timeout();
-    let interval = SETTINGS.health_check_interval();
+fn publish_sidecar_status(app: &tauri::AppHandle, payload: SidecarStatusPayload) {
+    *app.state::<SidecarState>().status.lock().unwrap() = payload.clone();
+    let _ = app.emit("sidecar-state-changed", payload);
+}
 
-    log::info!("Waiting for backend at {}...", backend_url);
-    let start = Instant::now();
+fn parse_bound_message(bytes: &[u8]) -> Result<BoundAnnouncement, SidecarFailure> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        SidecarFailure::new(
+            "sidecar_protocol_error",
+            "Backend bound message is not valid UTF-8.",
+        )
+    })?;
+    let announcement: BoundAnnouncement = serde_json::from_str(text).map_err(|_| {
+        SidecarFailure::new(
+            "sidecar_protocol_error",
+            "Backend bound message is malformed.",
+        )
+    })?;
+    if announcement.event != "bound" || announcement.host != "127.0.0.1" || announcement.port == 0 {
+        return Err(SidecarFailure::new(
+            "sidecar_protocol_error",
+            "Backend announced an invalid loopback address.",
+        ));
+    }
+    Ok(announcement)
+}
 
-    while start.elapsed() < timeout {
-        match ureq::get(&health_endpoint).call() {
-            Ok(response) if response.status() == 200 => {
-                log::info!("Backend is ready (took {:?})", start.elapsed());
-                return Ok(());
+fn remaining_wait(deadline: Instant, maximum: Duration) -> Result<Duration, SidecarFailure> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        Err(SidecarFailure::new(
+            "sidecar_start_timeout",
+            "Backend did not become ready within 30 seconds.",
+        ))
+    } else {
+        Ok(remaining.min(maximum))
+    }
+}
+
+fn await_sidecar_ready(
+    receiver: &mpsc::Receiver<SidecarProcessEvent>,
+    deadline: Instant,
+    interval: Duration,
+    mut health_probe: impl FnMut(&BoundAnnouncement) -> HealthProbe,
+) -> Result<BoundAnnouncement, SidecarFailure> {
+    let announcement =
+        match receiver.recv_timeout(remaining_wait(deadline, Duration::from_secs(30))?) {
+            Ok(SidecarProcessEvent::Stdout(line)) => parse_bound_message(&line)?,
+            Ok(SidecarProcessEvent::Error) => {
+                return Err(SidecarFailure::new(
+                    "sidecar_protocol_error",
+                    "Backend output could not be read.",
+                ));
             }
-            Ok(response) => {
-                log::debug!("Health check returned status {}", response.status());
+            Ok(SidecarProcessEvent::Terminated) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(SidecarFailure::new(
+                    "sidecar_exited",
+                    "Backend exited before it became ready.",
+                ));
             }
-            Err(e) => {
-                log::debug!("Health check failed: {}", e);
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(SidecarFailure::new(
+                    "sidecar_start_timeout",
+                    "Backend did not announce a port within 30 seconds.",
+                ));
+            }
+        };
+
+    loop {
+        while let Ok(event) = receiver.try_recv() {
+            match event {
+                SidecarProcessEvent::Stdout(_) => {
+                    return Err(SidecarFailure::new(
+                        "sidecar_protocol_error",
+                        "Backend sent more than one bound message.",
+                    ));
+                }
+                SidecarProcessEvent::Error => {
+                    return Err(SidecarFailure::new(
+                        "sidecar_protocol_error",
+                        "Backend output could not be read.",
+                    ));
+                }
+                SidecarProcessEvent::Terminated => {
+                    return Err(SidecarFailure::new(
+                        "sidecar_exited",
+                        "Backend exited before it became ready.",
+                    ));
+                }
             }
         }
-        thread::sleep(interval);
+
+        match health_probe(&announcement) {
+            HealthProbe::Ready => return Ok(announcement),
+            HealthProbe::Rejected => {
+                return Err(SidecarFailure::new(
+                    "sidecar_health_failed",
+                    "Backend health check returned a non-200 response.",
+                ));
+            }
+            HealthProbe::Retry => thread::sleep(remaining_wait(deadline, interval)?),
+        }
+    }
+}
+
+fn probe_backend_health(announcement: &BoundAnnouncement, token: &InternalToken) -> HealthProbe {
+    let endpoint = format!("{}/api/v1/health", announcement.api_base_url());
+    match ureq::get(&endpoint)
+        .set("Authorization", &format!("Bearer {}", token.as_str()))
+        .set("X-Internal-Token", token.as_str())
+        .call()
+    {
+        Ok(response) if response.status() == 200 => HealthProbe::Ready,
+        Ok(_) | Err(ureq::Error::Status(_, _)) => HealthProbe::Rejected,
+        Err(ureq::Error::Transport(_)) => HealthProbe::Retry,
+    }
+}
+
+fn development_data_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("tauri directory must have a project root")
+        .join(".data")
+}
+
+fn watch_running_sidecar(app: AppHandle, receiver: mpsc::Receiver<SidecarProcessEvent>) {
+    thread::spawn(move || {
+        if let Ok(event) = receiver.recv() {
+            let state = app.state::<SidecarState>();
+            match event {
+                SidecarProcessEvent::Terminated => {
+                    let (terminated, wake) = &state.terminated;
+                    *terminated.lock().unwrap() = true;
+                    wake.notify_all();
+                    *state.pid.lock().unwrap() = None;
+                    if !state.stopping.load(Ordering::SeqCst) {
+                        publish_sidecar_status(
+                            &app,
+                            SidecarStatusPayload::failed(
+                                "sidecar_exited",
+                                "The local backend stopped unexpectedly. Restart the app.",
+                            ),
+                        );
+                    }
+                }
+                SidecarProcessEvent::Stdout(_) | SidecarProcessEvent::Error => {
+                    if !state.stopping.load(Ordering::SeqCst) {
+                        publish_sidecar_status(
+                            &app,
+                            SidecarStatusPayload::failed(
+                                "sidecar_protocol_error",
+                                "The local backend violated its startup protocol. Restart the app.",
+                            ),
+                        );
+                        if let Some(child) = state.child.lock().unwrap().take() {
+                            let _ = child.kill();
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn cleanup_failed_start(app: &AppHandle, failure: SidecarFailure) -> SidecarFailure {
+    let state = app.state::<SidecarState>();
+    if let Some(child) = state.child.lock().unwrap().take() {
+        let _ = child.kill();
+    }
+    *state.pid.lock().unwrap() = None;
+    publish_sidecar_status(
+        app,
+        SidecarStatusPayload::failed(failure.code, failure.message),
+    );
+    failure
+}
+
+/// Start and own FastAPI in both development and packaged builds.
+fn start_backend(app: &tauri::AppHandle) -> Result<(), SidecarFailure> {
+    publish_sidecar_status(app, SidecarStatusPayload::starting());
+
+    #[cfg(debug_assertions)]
+    if Settings::is_e2e_mode() {
+        let base_url = SETTINGS.backend_url();
+        app.state::<BackendClient>().set_base_path(base_url.clone());
+        publish_sidecar_status(app, SidecarStatusPayload::ready(base_url));
+        return Ok(());
     }
 
-    Err(format!(
-        "Backend not ready after {:?}. Is it running? Try: make fastapi",
-        timeout
-    ))
+    let startup_deadline = Instant::now() + SETTINGS.health_check_timeout();
+    let state = app.state::<SidecarState>();
+    let data_dir = if Settings::is_dev_mode() {
+        development_data_dir()
+    } else {
+        app.path().app_data_dir().map_err(|_| {
+            SidecarFailure::new(
+                "sidecar_spawn_failed",
+                "Backend data directory is unavailable.",
+            )
+        })?
+    };
+    std::fs::create_dir_all(&data_dir).map_err(|_| {
+        SidecarFailure::new(
+            "sidecar_spawn_failed",
+            "Backend data directory could not be created.",
+        )
+    })?;
+
+    let mut env = sidecar_environment(&data_dir, &state.internal_token);
+    env.insert("HOST".into(), "127.0.0.1".into());
+    env.insert("PORT".into(), "0".into());
+    app.state::<GatewayHttpState>().append_environment(&mut env);
+
+    let command = if Settings::is_dev_mode() {
+        app.shell()
+            .command("uv")
+            .args(["run", "python", "-m", "app.main"])
+            .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fastapi"))
+    } else {
+        app.shell().sidecar("fastapi-server").map_err(|_| {
+            SidecarFailure::new(
+                "sidecar_binary_missing",
+                "Packaged backend executable is missing.",
+            )
+        })?
+    };
+    let (mut shell_events, child) = command.envs(env).spawn().map_err(|_| {
+        SidecarFailure::new(
+            "sidecar_spawn_failed",
+            "Backend process could not be started.",
+        )
+    })?;
+    let pid = child.pid();
+    *state.pid.lock().unwrap() = Some(pid);
+    *state.child.lock().unwrap() = Some(child);
+    state.stopping.store(false, Ordering::SeqCst);
+    *state.terminated.0.lock().unwrap() = false;
+
+    let (process_sender, process_receiver) = mpsc::channel();
+    tauri::async_runtime::spawn(async move {
+        while let Some(event) = shell_events.recv().await {
+            let event = match event {
+                CommandEvent::Stdout(line) => Some(SidecarProcessEvent::Stdout(line)),
+                CommandEvent::Error(_) => Some(SidecarProcessEvent::Error),
+                CommandEvent::Terminated(_) => Some(SidecarProcessEvent::Terminated),
+                CommandEvent::Stderr(_) => None,
+                _ => None,
+            };
+            if let Some(event) = event {
+                let terminated = matches!(event, SidecarProcessEvent::Terminated);
+                if process_sender.send(event).is_err() || terminated {
+                    break;
+                }
+            }
+        }
+    });
+
+    let announcement = await_sidecar_ready(
+        &process_receiver,
+        startup_deadline,
+        SETTINGS.health_check_interval(),
+        |announcement| probe_backend_health(announcement, &state.internal_token),
+    )
+    .map_err(|failure| cleanup_failed_start(app, failure))?;
+    let base_url = announcement.api_base_url();
+    app.state::<BackendClient>().set_base_path(base_url.clone());
+    publish_sidecar_status(app, SidecarStatusPayload::ready(base_url));
+    watch_running_sidecar(app.clone(), process_receiver);
+    Ok(())
+}
+
+fn startup_backend_error(error: impl std::fmt::Display) -> std::io::Error {
+    log::error!("sidecar startup failed: {error}");
+    std::io::Error::other("FastAPI sidecar failed readiness")
 }
 
 #[cfg(any(test, not(debug_assertions)))]
@@ -102,105 +495,118 @@ fn run_production_backend_startup<C>(
     }
 }
 
-/// Start the FastAPI backend.
-/// - In development: assumes backend is running separately (uvicorn --reload)
-/// - In production: spawns the bundled sidecar binary
-#[allow(unused_variables)]
-fn start_backend(app: &tauri::AppHandle) -> Result<(), String> {
-    if Settings::is_dev_mode() {
-        log::info!(
-            "Dev mode: expecting FastAPI backend at {}",
-            SETTINGS.backend_url()
-        );
-        log::info!("Run: make fastapi");
-        #[cfg(debug_assertions)]
-        if Settings::is_e2e_mode() {
-            log::info!("E2E mode: skipping external FastAPI readiness");
-            return Ok(());
-        }
-    } else {
-        #[cfg(not(debug_assertions))]
-        {
-            // Get app data directory
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| format!("Failed to get app data dir: {}", e))?;
-
-            // Ensure directory exists
-            std::fs::create_dir_all(&data_dir)
-                .map_err(|e| format!("Failed to create data dir: {}", e))?;
-
-            log::info!("Starting FastAPI sidecar with DATA_DIR={:?}", data_dir);
-
-            // Set environment variables for the sidecar
-            let state = app.state::<SidecarState>();
-            let mut env: HashMap<String, String> =
-                sidecar_environment(&data_dir, &state.internal_token);
-            app.state::<GatewayHttpState>().append_environment(&mut env);
-
-            // Spawn the sidecar
-            let (_rx, child) = app
-                .shell()
-                .sidecar("fastapi-server")
-                .map_err(|e| format!("Failed to create sidecar command: {}", e))?
-                .envs(env)
-                .spawn()
-                .map_err(|e| format!("Failed to spawn sidecar: {}", e))?;
-
-            // Store the child handle for cleanup
-            let state = app.state::<SidecarState>();
-            *state.child.lock().unwrap() = Some(child);
-
-            log::info!("FastAPI sidecar spawned");
-
-            let state = app.state::<SidecarState>();
-            let mut child = state.child.lock().unwrap();
-            return run_production_backend_startup(
-                &mut child,
-                wait_for_backend,
-                terminate_sidecar_child,
-                remove_socket_path,
-            );
+fn wait_for_api_port_to_close(base_url: &str, timeout: Duration) -> bool {
+    let Some(address) = base_url.strip_prefix("http://") else {
+        return false;
+    };
+    let Ok(address) = address.parse() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)) {
+            Err(_) => return true,
+            Ok(_) if Instant::now() >= deadline => return false,
+            Ok(_) => thread::sleep(Duration::from_millis(50)),
         }
     }
-
-    // Wait for backend to be ready (both dev and prod)
-    wait_for_backend()
 }
 
-fn startup_backend_error(error: String) -> std::io::Error {
-    log::error!("Failed to start backend: {}", error);
-    std::io::Error::other("FastAPI sidecar failed readiness")
+#[cfg(windows)]
+fn force_kill_process_tree(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(0x0800_0000)
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
-#[cfg(not(debug_assertions))]
-fn terminate_sidecar_child(child: tauri_plugin_shell::process::CommandChild) {
-    if let Err(error) = child.kill() {
-        log::warn!("Failed to stop FastAPI sidecar: {}", error);
-    } else {
-        log::info!("FastAPI sidecar stopped");
+#[cfg(not(windows))]
+fn force_kill_process_tree(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn process_has_exited(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return true;
+        };
+        let exited = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+        let _ = CloseHandle(process);
+        exited
     }
 }
 
-/// Stop the FastAPI sidecar gracefully.
-#[allow(unused_variables)]
+#[cfg(not(windows))]
+fn process_has_exited(_pid: u32) -> bool {
+    true
+}
+
+/// Request graceful shutdown, then force-clean the process tree after five seconds.
 fn stop_backend(app: &tauri::AppHandle) {
-    if Settings::is_dev_mode() {
-        log::info!("Dev mode: no sidecar to stop");
+    let state = app.state::<SidecarState>();
+    if state.stopping.swap(true, Ordering::SeqCst) {
         return;
     }
+    let base_url = state.status.lock().unwrap().api_base_url.clone();
+    if let Some(base_url) = &base_url {
+        let _ = ureq::post(&format!("{base_url}/internal/shutdown"))
+            .set("X-Internal-Token", state.internal_token.as_str())
+            .call();
+    }
 
-    #[cfg(not(debug_assertions))]
-    {
-        let state = app.state::<SidecarState>();
-        let mut child_guard = state.child.lock().unwrap();
+    let (terminated, wake) = &state.terminated;
+    let (terminated, _) = wake
+        .wait_timeout_while(
+            terminated.lock().unwrap(),
+            Duration::from_secs(5),
+            |value| !*value,
+        )
+        .unwrap();
+    let exited_gracefully = *terminated;
+    drop(terminated);
 
-        if let Some(child) = child_guard.take() {
-            log::info!("Stopping FastAPI sidecar...");
-            terminate_sidecar_child(child);
+    let pid = *state.pid.lock().unwrap();
+    let mut cleanup_ok = true;
+    if !exited_gracefully {
+        log::warn!("sidecar_shutdown_timeout: forcing backend process tree cleanup");
+        cleanup_ok = pid.is_some_and(force_kill_process_tree);
+        if !cleanup_ok {
+            if let Some(child) = state.child.lock().unwrap().take() {
+                cleanup_ok = child.kill().is_ok();
+            }
         }
     }
+    let _ = state.child.lock().unwrap().take();
+    let process_exited = pid.is_none_or(process_has_exited);
+    let port_closed = base_url
+        .as_deref()
+        .is_none_or(|url| wait_for_api_port_to_close(url, Duration::from_secs(1)));
+    *state.pid.lock().unwrap() = None;
+
+    if cleanup_ok && process_exited && port_closed {
+        publish_sidecar_status(app, SidecarStatusPayload::stopped());
+    } else {
+        log::error!("sidecar_cleanup_failed: backend process or listener remains");
+        publish_sidecar_status(
+            app,
+            SidecarStatusPayload::failed(
+                "sidecar_cleanup_failed",
+                "The local backend could not be cleaned up completely.",
+            ),
+        );
+    }
+}
+
+#[tauri::command]
+fn get_sidecar_status(state: State<'_, SidecarState>) -> SidecarStatusPayload {
+    state.status.lock().unwrap().clone()
 }
 
 fn stop_gateway(app: &tauri::AppHandle) {
@@ -404,39 +810,49 @@ fn create_system_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>>
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let instance_guard = match acquire_instance_guard() {
+        Ok(guard) => guard,
+        Err(_) => {
+            show_duplicate_instance_error();
+            return;
+        }
+    };
     let internal_token = Arc::new(InternalToken::generate());
+    let backend_client = BackendClient::new(Arc::clone(&internal_token));
+    let app_state = {
+        #[cfg(debug_assertions)]
+        {
+            if std::env::var("SELF_LEARNING_E2E").as_deref() == Ok("1") {
+                AppState::e2e_mock()
+            } else {
+                AppState::production_with_metadata_and_audit(
+                    Arc::new(BackendMetadataStore::new(backend_client.clone())),
+                    Arc::new(BackendAuditSink::new(backend_client.clone())),
+                )
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            AppState::production_with_metadata_and_audit(
+                Arc::new(BackendMetadataStore::new(backend_client.clone())),
+                Arc::new(BackendAuditSink::new(backend_client.clone())),
+            )
+        }
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .manage(SidecarState {
             child: Mutex::new(None),
+            pid: Mutex::new(None),
             internal_token: Arc::clone(&internal_token),
+            status: Mutex::new(SidecarStatusPayload::starting()),
+            stopping: AtomicBool::new(false),
+            terminated: (Mutex::new(false), Condvar::new()),
+            _instance_guard: instance_guard,
         })
-        .manage(BackendClient::new(Arc::clone(&internal_token)))
-        .manage({
-            #[cfg(debug_assertions)]
-            {
-                if std::env::var("SELF_LEARNING_E2E").as_deref() == Ok("1") {
-                    AppState::e2e_mock()
-                } else {
-                    {
-                        let client = BackendClient::new(Arc::clone(&internal_token));
-                        AppState::production_with_metadata_and_audit(
-                            Arc::new(BackendMetadataStore::new(client.clone())),
-                            Arc::new(BackendAuditSink::new(client)),
-                        )
-                    }
-                }
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                let client = BackendClient::new(Arc::clone(&internal_token));
-                AppState::production_with_metadata_and_audit(
-                    Arc::new(BackendMetadataStore::new(client.clone())),
-                    Arc::new(BackendAuditSink::new(client)),
-                )
-            }
-        })
+        .manage(backend_client)
+        .manage(app_state)
         .manage(SocketServerState::default())
         .manage(GatewayHttpState::default())
         .setup(|app| {
@@ -494,6 +910,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_data_dir,
             is_dev_mode,
+            get_sidecar_status,
             toggle_window_maximize,
             start_chatgpt_oauth,
             get_auth_status,
@@ -512,45 +929,114 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{run_production_backend_startup, startup_backend_error};
-    use std::fs;
-    use std::sync::{Arc, Mutex};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
-    struct FakeSidecarChild {
-        terminated: Arc<Mutex<bool>>,
+    #[test]
+    fn bound_message_requires_exact_utf8_json_contract() {
+        let parsed =
+            parse_bound_message(br#"{"event":"bound","host":"127.0.0.1","port":49152}"#).unwrap();
+        assert_eq!(parsed.api_base_url(), "http://127.0.0.1:49152");
+
+        for invalid in [
+            br#"{"event":"ready","host":"127.0.0.1","port":49152}"#.as_slice(),
+            br#"{"event":"bound","host":"0.0.0.0","port":49152}"#.as_slice(),
+            br#"{"event":"bound","host":"127.0.0.1","port":0}"#.as_slice(),
+            br#"{"event":"bound","host":"127.0.0.1","port":49152,"extra":true}"#.as_slice(),
+            b"not-json".as_slice(),
+            &[0xff, 0xfe],
+        ] {
+            assert_eq!(
+                parse_bound_message(invalid).unwrap_err().code,
+                "sidecar_protocol_error"
+            );
+        }
     }
 
     #[test]
-    fn startup_readiness_failure_returns_error_without_lifecycle_event_and_cleans_up() {
-        let terminated = Arc::new(Mutex::new(false));
-        let child_terminated = Arc::clone(&terminated);
-        let socket_path = std::env::temp_dir().join(format!(
-            "self-learning-agent-startup-cleanup-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::write(&socket_path, b"socket placeholder").unwrap();
-        let cleanup_path = socket_path.clone();
-        let mut child = Some(FakeSidecarChild { terminated });
-        let lifecycle_events: Vec<&str> = Vec::new();
+    fn duplicate_bound_message_fails_before_ready() {
+        let (sender, receiver) = mpsc::channel();
+        let bound = br#"{"event":"bound","host":"127.0.0.1","port":49152}"#.to_vec();
+        sender
+            .send(SidecarProcessEvent::Stdout(bound.clone()))
+            .unwrap();
+        sender.send(SidecarProcessEvent::Stdout(bound)).unwrap();
 
-        let readiness_error = run_production_backend_startup(
-            &mut child,
-            || Err("health check failed".to_string()),
-            move |child| *child.terminated.lock().unwrap() = true,
-            move || fs::remove_file(cleanup_path).unwrap(),
+        let error = await_sidecar_ready(
+            &receiver,
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_millis(1),
+            |_| HealthProbe::Ready,
         )
         .unwrap_err();
-        let error = startup_backend_error(readiness_error);
+        assert_eq!(error.code, "sidecar_protocol_error");
+    }
 
-        assert_eq!(error.to_string(), "FastAPI sidecar failed readiness");
-        assert!(child.is_none());
-        assert!(*child_terminated.lock().unwrap());
-        assert!(!socket_path.exists());
-        assert!(lifecycle_events.is_empty());
+    #[test]
+    fn early_exit_fails_immediately() {
+        let (sender, receiver) = mpsc::channel();
+        sender.send(SidecarProcessEvent::Terminated).unwrap();
+        let error = await_sidecar_ready(
+            &receiver,
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_millis(1),
+            |_| HealthProbe::Ready,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "sidecar_exited");
+    }
+
+    #[test]
+    fn non_200_health_response_fails_without_retrying() {
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(SidecarProcessEvent::Stdout(
+                br#"{"event":"bound","host":"127.0.0.1","port":49152}"#.to_vec(),
+            ))
+            .unwrap();
+        let error = await_sidecar_ready(
+            &receiver,
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_millis(1),
+            |_| HealthProbe::Rejected,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "sidecar_health_failed");
+    }
+
+    #[test]
+    fn health_probe_sends_bearer_and_internal_token_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = InternalToken::generate();
+        let expected_token = token.as_str().to_owned();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            let size = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..size]);
+            assert!(request.starts_with("GET /api/v1/health HTTP/1.1"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains(&format!("x-internal-token: {}", expected_token).to_ascii_lowercase()));
+            assert!(request.to_ascii_lowercase().contains(
+                &format!("authorization: bearer {}", expected_token).to_ascii_lowercase()
+            ));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let announcement = BoundAnnouncement {
+            event: "bound".into(),
+            host: "127.0.0.1".into(),
+            port,
+        };
+
+        assert!(matches!(
+            probe_backend_health(&announcement, &token),
+            HealthProbe::Ready
+        ));
+        server.join().unwrap();
     }
 }
