@@ -111,9 +111,12 @@ impl From<&str> for ContentType {
     }
 }
 
+pub mod audit_events_api;
 pub mod default_api;
 pub mod items_api;
 pub mod login_api;
+pub mod provider_accounts_api;
 pub mod users_api;
+pub mod window_api;
 
 pub mod configuration;
